@@ -173,7 +173,7 @@ pub extern "C" fn vodka_coop_split_layout(layout: u32, keep_history: u32) {
 }
 
 /// How the split shows the title's interface, at each change: bit 0 the first player aims, bit 1
-/// a smaller minimap in both halves, bit 2 the first player's weapon wheel is open.
+/// a smaller minimap in the first player's half, bit 2 the first player's weapon wheel is open.
 #[unsafe(no_mangle)]
 pub extern "C" fn vodka_coop_interface(bits: u32) {
     larp_hle::coopview::set_interface(bits as u8);
