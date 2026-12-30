@@ -108,6 +108,61 @@ pub fn set_layout(layout: u8, keep_history: bool, swap: bool) {
     );
 }
 
+/// The first player aims with the game's own crosshair (the script host says so at each change).
+static AIMING: AtomicBool = AtomicBool::new(false);
+
+pub fn set_aiming(aiming: bool) {
+    AIMING.store(aiming, Ordering::Relaxed);
+}
+
+/// A rectangle: its corner and its size.
+type Rect = ([u32; 2], [u32; 2]);
+
+/// `rects` without what lies in `hole`.
+fn without(rects: &[Rect], hole: Rect) -> Vec<Rect> {
+    let mut out = Vec::new();
+    let [hx0, hy0] = hole.0;
+    let [hx1, hy1] = [hx0 + hole.1[0], hy0 + hole.1[1]];
+    for &([x0, y0], [w, h]) in rects {
+        let (x1, y1) = (x0 + w, y0 + h);
+        // The hole's part inside this rectangle.
+        let (l, t, r, b) = (hx0.clamp(x0, x1), hy0.clamp(y0, y1), hx1.clamp(x0, x1), hy1.clamp(y0, y1));
+        if l >= r || t >= b {
+            out.push(([x0, y0], [w, h]));
+            continue;
+        }
+        for (left, top, right, bottom) in [(x0, y0, x1, t), (x0, b, x1, y1), (x0, t, l, b), (r, t, x1, b)] {
+            if left < right && top < bottom {
+                out.push(([left, top], [right - left, bottom - top]));
+            }
+        }
+    }
+    out
+}
+
+/// Where a cropped split draws the title's interface, laid over the whole picture: the corner it
+/// starts at and the part of the window drawn. While the first player aims, the middle of the
+/// interface (the crosshair) goes to the middle of that player's half, where the scene's centre
+/// is, and not to the line between the two halves.
+fn interface_pieces(view: u8, aiming: bool, band: D3D12_BOX, [x, y]: [u32; 2], [width, height]: [u32; 2]) -> Vec<([i32; 2], Rect)> {
+    let half = [band.right - band.left, band.bottom - band.top];
+    let shown: Rect = ([x, y], half);
+    if !aiming {
+        return vec![([0, 0], shown)];
+    }
+    let side = (height / 5).min(half[0]).min(half[1]);
+    let around = |cx: u32, cy: u32| -> Rect { ([cx.saturating_sub(side / 2), cy.saturating_sub(side / 2)], [side, side]) };
+    let mut base = without(&[shown], around(width / 2, height / 2));
+    let mut pieces = Vec::new();
+    if view != SECOND {
+        let cross = around(x + half[0] / 2, y + half[1] / 2);
+        base = without(&base, cross);
+        pieces.push(([x as i32 - band.left as i32, y as i32 - band.top as i32], cross));
+    }
+    pieces.extend(base.into_iter().map(|rect| ([0, 0], rect)));
+    pieces
+}
+
 /// The layout shows each view's frame whole.
 pub(crate) fn whole(layout: u8) -> bool {
     matches!(layout, SIDE_BY_SIDE_WHOLE | TOP_BOTTOM_WHOLE)
@@ -1016,9 +1071,16 @@ pub(crate) fn record_split(
             list.ResourceBarrier(&[crate::host::transition(&composed, state, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
             state = D3D12_RESOURCE_STATE_RENDER_TARGET;
             let half = [band.right - band.left, band.bottom - band.top];
-            let (at, size) = if whole(layout) { ([x, y], half) } else { ([0, 0], [picture.Width as u32, picture.Height]) };
+            let full = [picture.Width as u32, picture.Height];
+            let (size, pieces) = if whole(layout) {
+                (half, vec![([x as i32, y as i32], ([x, y], half))])
+            } else {
+                (full, interface_pieces(view, AIMING.load(Ordering::Relaxed), band, [x, y], full))
+            };
             for plane in planes {
-                crate::planes::record_at(host, list, &composed, at, size, ([x, y], half), format, &plane.0.texture, plane.1, crate::planes::Layer::Overlay);
+                for (at, clip) in &pieces {
+                    crate::planes::record_at(host, list, &composed, *at, size, *clip, format, &plane.0.texture, plane.1, crate::planes::Layer::Overlay);
+                }
             }
         }
         list.ResourceBarrier(&[crate::host::transition(&composed, state, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
@@ -1524,6 +1586,38 @@ mod tests {
         // Odd sizes: the band fits the frame and the half fits the picture.
         let (b, at) = split_region(SECOND, TOP_BOTTOM, 1366, 767);
         assert!(b.bottom <= 767 && at[1] + (b.bottom - b.top) == 767);
+    }
+
+    #[test]
+    fn the_crosshair_is_in_the_middle_of_the_first_players_half() {
+        for (layout, centre) in [(SIDE_BY_SIDE, [480, 540]), (TOP_BOTTOM, [960, 270])] {
+            for view in [MAIN, SECOND] {
+                let (band, at) = split_region(view, layout, 1920, 1080);
+                let pieces = interface_pieces(view, true, band, at, [1920, 1080]);
+                // Which pixel of the interface each pixel of the window shows, at most once.
+                let shown = |px: i32, py: i32| {
+                    let hits: Vec<_> = pieces
+                        .iter()
+                        .filter(|(_, ([l, t], [w, h]))| {
+                            px >= *l as i32 && py >= *t as i32 && px < (l + w) as i32 && py < (t + h) as i32
+                        })
+                        .map(|(from, _)| [px - from[0], py - from[1]])
+                        .collect();
+                    assert!(hits.len() <= 1);
+                    hits.first().copied()
+                };
+                // No half crosshair on the line between the halves.
+                assert_eq!(shown(959, 539), None);
+                assert_eq!(shown(960, 540), None);
+                if view == MAIN {
+                    assert_eq!(shown(centre[0], centre[1]), Some([960, 540]));
+                    assert_eq!(shown(5, 5), Some([5, 5]));  // the corners stay
+                } else {
+                    assert_eq!(shown(1915, 1075), Some([1915, 1075]));
+                }
+                assert_eq!(interface_pieces(view, false, band, at, [1920, 1080]).len(), 1);
+            }
+        }
     }
 
     #[test]

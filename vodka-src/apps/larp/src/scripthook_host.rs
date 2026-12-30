@@ -172,6 +172,12 @@ pub extern "C" fn vodka_coop_split_layout(layout: u32, keep_history: u32) {
     larp_hle::coopview::set_layout(u8::try_from(layout).unwrap_or(u8::MAX), keep_history & 1 != 0, keep_history & 2 != 0);
 }
 
+/// The first player starts (1) or stops (0) aiming: the split puts the game's crosshair in the middle of their half.
+#[unsafe(no_mangle)]
+pub extern "C" fn vodka_coop_aiming(aiming: u32) {
+    larp_hle::coopview::set_aiming(aiming != 0);
+}
+
 /// Co-op asked for this run: `VICTORY_SCRIPTHOOK`, else the runner's own name.
 fn asked() -> anyhow::Result<bool> {
     Ok(match std::env::var_os("VICTORY_SCRIPTHOOK") {

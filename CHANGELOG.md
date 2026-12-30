@@ -7,7 +7,11 @@
 - Updated `vodka-coop.exe` to build from VODKA 0.9.2 (commit `330ec30`), build ID `1.1.0+vodka.0.9.2`.
 - Updated version gating: TwinPort now requires VODKA 0.9.2 (older versions are refused).
 - Inherits all VODKA 0.9.2 improvements: DualSense USB/Bluetooth support, split-wait FPS pacing, separate DLSS SR/RR presets, XeSS frame generation, mod profiles, button remapping, controller-only mode.
-- No breaking API changes from 0.9.0; the co-op patch applies to 0.9.2 without modification.
+- The co-op changes were ported to 0.9.2 by hand where its code had changed.
+- **Split screen, player 1's crosshair**: it was drawn on the line between the two halves. While player 1 aims, it is now in the middle of their half.
+- **Split screen, player 2's camera**: placed as player 1's (distance, shoulder, field of view), on foot, aiming and in a vehicle.
+- **Split screen, player 2's aim**: on foot, LT brings the camera over the shoulder, the right stick aims it and RT shoots at the middle of the view. The automatic lock is no longer used there; the Assisted mode still corrects near misses. Aiming with empty hands draws a gun.
+- **Joining**: START opens a choice of character (as player 1, Jason or Lucia).
 
 ## 1.0.0
 

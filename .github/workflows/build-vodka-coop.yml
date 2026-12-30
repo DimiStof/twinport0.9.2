@@ -1,9 +1,11 @@
-name: Build vodka-coop.exe
+name: Build co-op update
 
 on:
   push:
     paths:
       - 'vodka-src/**'
+      - 'plugin/**'
+      - 'package/update/**'
       - '.github/workflows/build-vodka-coop.yml'
   workflow_dispatch:
 
@@ -11,9 +13,9 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  runner:
     runs-on: windows-2025
-    timeout-minutes: 60
+    timeout-minutes: 90
     defaults:
       run:
         shell: powershell
@@ -42,23 +44,72 @@ jobs:
           $hash = (Get-FileHash "vodka-coop.exe" -Algorithm SHA256).Hash
           Write-Host "SHA-256: $hash"
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: vodka-coop
           path: vodka-src/vodka-coop.exe
           retention-days: 90
 
-      - name: Create Release
+  plugin:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and test story_probe.asi
+        shell: powershell
+        run: |
+          cmake -S plugin -B out/plugin -A x64 "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded"
+          if ($LASTEXITCODE) { exit 1 }
+          cmake --build out/plugin --config Release
+          if ($LASTEXITCODE) { exit 1 }
+          ctest --test-dir out/plugin -C Release --output-on-failure --no-tests=error
+          if ($LASTEXITCODE) { exit 1 }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: story_probe
+          path: out/plugin/Release/story_probe.asi
+          if-no-files-found: error
+          retention-days: 90
+
+  package:
+    needs: [runner, plugin]
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: package/update
+      - uses: actions/download-artifact@v4
+        with:
+          path: update
+          merge-multiple: true
+
+      - name: Try the installer, then zip
+        shell: powershell
+        run: |
+          Copy-Item package/update/* update
+          $try = Join-Path $env:RUNNER_TEMP 'Twin Port'
+          $payload = Join-Path $try 'payload/0.9.2'
+          New-Item -ItemType Directory -Force "$payload/shvi/plugins" | Out-Null
+          Set-Content "$payload/vodka-coop.exe" old
+          Set-Content "$payload/shvi/plugins/story_probe.asi" old
+          '{"vodka-coop.exe":"0","shvi/plugins/story_probe.asi":"0","shader-replace/a.dxil":"KEEP"}' | Set-Content "$payload/hashes.json" -Encoding UTF8
+          powershell -NoProfile -ExecutionPolicy Bypass -File update/install.ps1 -TwinPort $try
+          if ($LASTEXITCODE) { exit 1 }
+          $h = Get-Content -Raw "$payload/hashes.json" | ConvertFrom-Json
+          if ($h.'shader-replace/a.dxil' -ne 'KEEP') { throw 'other fingerprints changed' }
+          foreach ($n in 'vodka-coop.exe', 'shvi/plugins/story_probe.asi') {
+            if ((Get-FileHash "$payload/$n").Hash -ne $h.$n) { throw "wrong fingerprint: $n" }
+          }
+          Compress-Archive update/* TwinPort-update.zip
+
+      - uses: softprops/action-gh-release@v2
         if: github.ref == 'refs/heads/main'
-        uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.1.0-build.${{ github.run_number }}
-          name: "vodka-coop.exe build #${{ github.run_number }}"
+          name: "TwinPort co-op update, build #${{ github.run_number }}"
           body: |
-            Automated build of `vodka-coop.exe` for TwinPort 1.1.0 (VODKA 0.9.2).
-
-            Build ID: `1.1.0+vodka.0.9.2`
-          files: vodka-src/vodka-coop.exe
-          draft: false
+            For TwinPort on VODKA 0.9.2. Close the game and TwinPort, extract `TwinPort-update.zip`, run `Install.cmd`.
+          files: TwinPort-update.zip
           prerelease: true

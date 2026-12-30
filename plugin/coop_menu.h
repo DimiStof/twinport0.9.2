@@ -500,6 +500,33 @@ public:
         return draw;
     }
 
+    // A player who pressed Start chooses who they play, with their own controller.
+    static shvi::ui::DrawList JoinPrompt(std::size_t player, const std::vector<std::string>& names, std::size_t chosen) {
+        using Cmd = shvi::ui::DrawCmd;
+        constexpr float x = 0.25f, y = 0.38f, w = 0.50f, h = 0.20f, pad = 0.015f, gap = 0.010f;
+        constexpr shvi::ui::Color gold{218, 178, 96, 255};
+        shvi::ui::DrawList out;
+        const auto text = [&](float at, float top, shvi::ui::Color color, std::string value, float scale) {
+            out.push_back({Cmd::Text, at, top, 0, 0, color, std::move(value), scale, shvi::ui::font::Bold, shvi::ui::Align::Center});
+        };
+        out.push_back({Cmd::Rect, x, y, w, h, {13, 14, 18, 225}, {}});
+        out.push_back({Cmd::Rect, x, y, w, 0.0024f, gold, {}});
+        text(x + w * 0.5f, y + 0.020f, {250, 248, 242, 255},
+             trf("join.title", "Player {0}: choose your character", {std::to_string(player)}), 0.36f);
+        const float count = static_cast<float>(names.size());
+        const float boxW = (w - 2.0f * pad - gap * (count - 1.0f)) / count;
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            const float left = x + pad + static_cast<float>(i) * (boxW + gap);
+            const bool on = i == chosen;
+            out.push_back({Cmd::Rect, left, y + 0.070f, boxW, 0.060f, on ? gold : shvi::ui::Color{44, 46, 54, 235}, {}});
+            text(left + boxW * 0.5f, y + 0.087f, on ? shvi::ui::Color{16, 16, 20, 255} : shvi::ui::Color{214, 210, 200, 255},
+                 names[i], 0.32f);
+        }
+        text(x + w * 0.5f, y + 0.155f, {158, 154, 144, 255},
+             tr("join.keys", "Left/Right: choose | A / Cross: join | B / Circle: cancel"), 0.28f);
+        return out;
+    }
+
     static shvi::ui::DrawList AppearancePrompt(std::size_t slot, const std::string& instruction) {
         using Cmd = shvi::ui::DrawCmd;
         return {

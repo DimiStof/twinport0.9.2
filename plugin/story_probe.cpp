@@ -354,6 +354,7 @@ struct CloneSlot {
     bool wasMoving = false;
     bool wasInVeh = false;
     bool wasAiming = false;
+    bool drewToAim = false;  // this press of the aim button has drawn a gun
     bool armed = false;
     float lastTaskHdgRad = -10.0f;
     float lastWalkPace = 0.0f;
@@ -1207,7 +1208,7 @@ struct SecondView {
     bool hasPose = false;
     bool hasYaw = false;  // kept when the view stops: it comes back facing where the player left it
     float yawRad = 0.0f;
-    float pitch = 0.22f;
+    float pitch = 0.12f;  // of the camera above the player: positive looks down
     float stickRight = 0.0f;
     float stickUp = 0.0f;
     bool stickFresh = false;
@@ -1220,6 +1221,15 @@ struct SecondView {
     std::int32_t lastResult = 0;
     using SplitLayout = void (*)(unsigned, unsigned);
     SplitLayout setLayout = nullptr;
+    // The first player aims: the runner puts the game's crosshair in the middle of their half.
+    using Aiming = void (*)(unsigned);
+    Aiming setAiming = nullptr;
+    int toldAiming = -1;
+    void tell_aiming(bool aiming) {
+        if (!setAiming || toldAiming == static_cast<int>(aiming)) return;
+        toldAiming = aiming;
+        setAiming(aiming ? 1u : 0u);
+    }
     unsigned layout = 1;  // 0 viewer, 1 top and bottom, 2 side by side
     bool wholeViews = false;
     bool keepHistory = false;
@@ -1233,12 +1243,57 @@ struct SecondView {
     int testCamera = 0;
     // The camera last given to the runner: the second player's HUD is projected with it.
     view_hud::Camera shown;
+    // What the camera turns around, above the position of the player or of their vehicle.
+    static constexpr float kFootAnchor = 0.65f, kRideAnchor = 0.9f;
     // Set by the caller, as for the shared camera: the shape test exists, and the player it ignores.
     bool canProbe = false;
     Ref probeIgnore{};
-    float radius = 4.6f;
-    float want = 4.6f;  // distance asked for by the last wall test
+    float radius = 0.0f;  // 0: at its place at once
+    bool walled = false;  // the last wall test met one, this far
+    float wallAt = 0.0f;
     LineTest wallTest;
+
+    // Where a camera stands from its player, along its own axes, and its field of view. Those of the first
+    // player's camera are read as they play (on foot, aiming, in a vehicle), so both views are framed alike,
+    // whatever camera distance is chosen in the game's settings; these values serve until then.
+    struct Rig {
+        float back, side, rise, fov;
+        bool known = false;
+    };
+    Rig walk{3.0f, 0.35f, 0.15f, 55.0f}, aim{1.5f, 0.50f, 0.10f, 42.0f}, ride{6.0f, 0.0f, 0.4f, 55.0f};
+    Rig rig = walk;
+    Rig* learning = nullptr;
+    float learnedFor = 0.0f;
+
+    // The first player's camera, seen from `anchor`: the point this camera turns around for its own player.
+    void learn(const view_hud::Camera& cam, Vec3 anchor, bool aiming, bool riding, float dt) {
+        Rig* now = riding ? (aiming ? nullptr : &ride) : aiming ? &aim : &walk;
+        if (now != learning) learning = now, learnedFor = 0.0f;
+        learnedFor += dt;
+        // Not while the game's camera still moves from one place to the other.
+        if (!now || learnedFor < 0.7f || !cam.ok || !finite(anchor)) return;
+        const Vec3 d{cam.pos.x - anchor.x, cam.pos.y - anchor.y, cam.pos.z - anchor.z};
+        const Rig seen{-view_hud::dot3(d, cam.fwd), view_hud::dot3(d, cam.right), view_hud::dot3(d, cam.up), cam.fovDeg, true};
+        // First person, a scope, a scene's camera: keep the last one of this kind.
+        if (seen.back < 0.6f || seen.back > (riding ? 14.0f : 7.0f) || std::fabs(seen.side) > 1.6f ||
+            seen.rise < -1.5f || seen.rise > 3.0f || seen.fov < 20.0f || seen.fov > 100.0f) return;
+        if (!now->known) {
+            *now = seen;
+            char line[160];
+            std::snprintf(line, sizeof(line), "story_probe: P2 camera as P1's %s: back %.2f side %.2f rise %.2f fov %.1f",
+                          now == &ride ? "in a vehicle" : now == &aim ? "aiming" : "on foot",
+                          seen.back, seen.side, seen.rise, seen.fov);
+            shvi::api()->log(line);
+            return;
+        }
+        // Closer only slowly: a wall behind the first player says nothing about the second.
+        const float quick = 1.0f - std::exp(-4.0f * dt), slow = 1.0f - std::exp(-0.3f * dt);
+        const float k = seen.back > now->back ? quick : slow;
+        now->back += (seen.back - now->back) * k;
+        now->side += (seen.side - now->side) * k;
+        now->rise += (seen.rise - now->rise) * k;
+        now->fov += (seen.fov - now->fov) * k;
+    }
     unsigned runner_flags(bool keep) const { return (keep ? 1u : 0u) | (swapState ? 2u : 0u); }
 
     // The runner's layout: 3 and 4 are side by side and top and bottom with whole views.
@@ -1273,6 +1328,8 @@ struct SecondView {
             setLayout = reinterpret_cast<SplitLayout>(
                 GetProcAddress(GetModuleHandleA(nullptr), "vodka_coop_split_layout"));
             if (setLayout) setLayout(runner_layout(), runner_flags(keepHistory));
+            setAiming = reinterpret_cast<Aiming>(GetProcAddress(GetModuleHandleA(nullptr), "vodka_coop_aiming"));
+            if (!setAiming) shvi::api()->log("story_probe: this vodka-coop.exe cannot centre P1's crosshair in the split");
             char line[256];
             std::snprintf(line, sizeof(line),
                           "story_probe: TwinPort second view asked, one tick in %d, layout %u%s%s%s (%s, runner %s)", period,
@@ -1356,11 +1413,13 @@ struct SecondView {
         layoutKeyWasDown = down;
     }
 
-    // The second player's sticks this tick (right stick orbits unless aiming).
-    void take_input(float right, float up, bool aiming, bool behind) {
-        stickRight = aiming ? 0.0f : right;
-        stickUp = aiming ? 0.0f : up;
-        aimHeld = aiming;
+    // The second player's sticks this tick. The right stick turns the camera, more finely while aiming on
+    // foot: the shot goes to the middle of the view. `twinStick`: it turns the weapon alone (at the wheel).
+    void take_input(float right, float up, bool aiming, bool twinStick, bool behind) {
+        const auto fine = [&](float v) { return twinStick ? 0.0f : aiming ? v * (0.25f + 0.35f * std::fabs(v)) : v; };
+        stickRight = fine(right);
+        stickUp = fine(up);
+        aimHeld = aiming || twinStick;
         behindHeld = behind && !aiming;
         stickFresh = true;
     }
@@ -1381,7 +1440,9 @@ struct SecondView {
         if (!hasPose) {
             if (!hasYaw) yawRad = hasHeading && std::isfinite(headingDeg) ? wrap_rad(headingDeg * 0.0174532925f) : 0.0f;
             hasYaw = true;
-            lookAt = Vec3{target.x, target.y, target.z + 0.65f};
+            lookAt = Vec3{target.x, target.y, target.z + kFootAnchor};
+            radius = 0.0f;
+            walled = false;
             hasPose = true;
         }
         if (!stickFresh) stickRight = stickUp = 0.0f, aimHeld = behindHeld = false;
@@ -1396,23 +1457,34 @@ struct SecondView {
         }
         vehicle = inVehicle ? riding : Ref{};
         yawRad = wrap_rad(yawRad - stickRight * 2.6f * dt);
-        pitch = clampf(pitch - stickUp * 1.6f * dt, -0.35f, 1.10f);
-        const Vec3 desired{target.x, target.y, target.z + (inVehicle ? 0.9f : 0.65f)};
-        lookAt = lerp_vec3(lookAt, desired, 1.0f - std::exp((inVehicle ? -30.0f : -12.0f) * dt));
-        // shortcut: one distance for every vehicle; ask the model's size if buses and trucks matter.
-        const float kRadius = inVehicle ? 7.2f : 4.6f;
+        pitch = clampf(pitch - stickUp * 1.6f * dt, -0.95f, 1.10f);
+        const bool aimRig = aimHeld && !inVehicle;
+        const Vec3 desired{target.x, target.y, target.z + (inVehicle ? kRideAnchor : kFootAnchor)};
+        lookAt = lerp_vec3(lookAt, desired, 1.0f - std::exp((inVehicle || aimRig ? -30.0f : -12.0f) * dt));
+        const Rig& to = inVehicle ? ride : aimRig ? aim : walk;
+        const float move = radius > 0.0f ? 1.0f - std::exp(-12.0f * dt) : 1.0f;
+        rig.back += (to.back - rig.back) * move;
+        rig.side += (to.side - rig.side) * move;
+        rig.rise += (to.rise - rig.rise) * move;
+        rig.fov += (to.fov - rig.fov) * move;
         const float yaw = inVehicle && behindHeld ? yawRad + kPi : yawRad;
-        const float sx = std::sin(yaw) * std::cos(pitch), sy = -std::cos(yaw) * std::cos(pitch), sz = std::sin(pitch);
+        const float cy = std::cos(yaw), sy = std::sin(yaw), cp = std::cos(pitch), sp = std::sin(pitch);
+        const Vec3 forward{-sy * cp, cy * cp, -sp}, right{cy, sy, 0.0f}, up{-sy * sp, cy * sp, cp};
+        const Vec3 off{-forward.x * rig.back + right.x * rig.side + up.x * rig.rise,
+                       -forward.y * rig.back + right.y * rig.side + up.y * rig.rise,
+                       -forward.z * rig.back + right.z * rig.side + up.z * rig.rise};
+        const float full = std::max(0.5f, std::sqrt(view_hud::dot3(off, off)));
+        const Vec3 dir{off.x / full, off.y / full, off.z / full};
         // Pulled in front of walls (fast), back out slowly, as the shared camera does; passers-by do not count.
         bool wall = false;
         Vec3 at{};
-        if (wallTest.read(wall, at)) want = wall ? clampf(std::sqrt(dist_sq(lookAt, at)) - 0.4f, 1.0f, kRadius) : kRadius;
-        if (canProbe) wallTest.ask(lookAt, Vec3{lookAt.x + sx * kRadius, lookAt.y + sy * kRadius, lookAt.z + sz * kRadius}, probeIgnore, 4);
-        radius += (want - radius) * (1.0f - std::exp((want < radius ? -30.0f : -4.0f) * dt));
-        camPos = Vec3{lookAt.x + sx * radius, lookAt.y + sy * radius, lookAt.z + sz * radius};
-        Vec3 forward, right, up;
-        if (!build_cam_basis_3d(camPos, lookAt, forward, right, up)) return;
-        publish(camPos, forward, right, up, 60.0f);
+        if (wallTest.read(wall, at)) walled = wall, wallAt = wall ? std::sqrt(dist_sq(lookAt, at)) : 0.0f;
+        const float want = canProbe && walled ? clampf(wallAt - 0.3f, 0.4f, full) : full;
+        if (canProbe) wallTest.ask(lookAt, Vec3{lookAt.x + off.x, lookAt.y + off.y, lookAt.z + off.z}, probeIgnore, 4);
+        if (radius <= 0.0f) radius = want;
+        radius += (want - radius) * (1.0f - std::exp((want < radius ? -30.0f : -6.0f) * dt));
+        camPos = Vec3{lookAt.x + dir.x * radius, lookAt.y + dir.y * radius, lookAt.z + dir.z * radius};
+        publish(camPos, forward, right, up, rig.fov);
     }
 
     void publish(Vec3 pos, Vec3 forward, Vec3 right, Vec3 up, float fov) {
@@ -3122,9 +3194,41 @@ int pick_auto_target(const std::vector<AimCandidate>& cands, Vec3 eye, float yaw
 Vec3 update_free_aim(CloneSlot& c, bool fresh, const CloneInput& in, Vec3 cpos,
                      float camFx, float camFy, float camRx, float camRy, float dt, std::uint64_t now,
                      coop_aim::Mode mode, Ref player, const std::vector<CloneSlot>& clones,
-                     Ref rayIgnore, float rayStart, const NativeAimFlags& f) {
+                     Ref rayIgnore, float rayStart, const NativeAimFlags& f, const view_hud::Camera* through = nullptr) {
     const Vec3 eye{cpos.x, cpos.y, cpos.z + 0.6f};
     const coop_aim::Tuning tune = coop_aim::tuning(mode);
+    if (through && through->ok) {
+        // A player with a view of their own aims with it, as player 1 does: the shot goes to the middle of the
+        // view. No lock; only the Assisted mode still turns a near miss into a hit.
+        const Vec3 at = through->pos, dir = through->fwd;
+        const float start = std::max(0.0f, view_hud::dot3({eye.x - at.x, eye.y - at.y, eye.z - at.z}, dir)) + 0.6f;
+        const Vec3 from{at.x + dir.x * start, at.y + dir.y * start, at.z + dir.z * start};
+        const Vec3 beyond{at.x + dir.x * (start + 120.0f), at.y + dir.y * (start + 120.0f), at.z + dir.z * (start + 120.0f)};
+        Vec3 hit{};
+        c.aimLine = f.shapeTest && probe_line(from, beyond, rayIgnore, hit) ? hit : beyond;
+        c.aimHit = c.aimLine;
+        c.aim = coop_aim::toward(eye.x, eye.y, eye.z, c.aimLine.x, c.aimLine.y, c.aimLine.z);
+        c.assistAim = c.aim;
+        c.aimBlend = 0.0f;
+        c.lastAimLock = c.keptLock = c.shotTarget = Ref{};
+        c.lockEvent = nullptr;
+        c.shotBlocked = false;
+        c.blockedSinceMs = 0;
+        if (mode == coop_aim::Mode::Assisted) {
+            coop_aim::State to{};
+            const Ref close = find_assist_target(c.actor, eye, c.aim.yaw, tune.coneRad, 60.0f, Ref{}, player, clones, f, to);
+            const Vec3 tp = valid(close) ? target_aim_point(close, f.humanPed) : Vec3{};
+            if (valid(close) && finite(tp) &&
+                coop_aim::corrects(c.aim, coop_aim::toward(eye.x, eye.y, eye.z, tp.x, tp.y, tp.z), std::sqrt(dist_sq(eye, tp)), tune)) {
+                c.shotTarget = close;
+                c.aimHit = tp;
+                c.shotBlocked = mate_on_line(c.actor, eye, tp, player, clones);
+            }
+        }
+        float dx = 0.0f, dy = 0.0f, dz = 0.0f;
+        coop_aim::direction(c.aim, dx, dy, dz);
+        return Vec3{eye.x + dx * 20.0f, eye.y + dy * 20.0f, eye.z + dz * 20.0f};
+    }
     if (fresh) {
         float fx = camFx, fy = camFy;
         resolve_aim_direction(c.actor, in.aimRight, in.aimUp, camFx, camFy, camRx, camRy, f.forward, fx, fy);
@@ -4475,7 +4579,7 @@ void run(void*) {
             return spawn.slotId == slotId;
         });
     };
-    const auto request_create = [&](std::size_t slotId) {
+    const auto request_create = [&](std::size_t slotId, std::uint64_t model = 0) {
         if (slotId >= kMaxClones || find_active_clone(clones, slotId) != clones.end() ||
             find_pending_clone(slotId) != pendingSpawns.end() || slot_cleaning(slotId)) return false;
         // The image bench measures one player alone: nobody joins until it ends.
@@ -4486,6 +4590,7 @@ void run(void*) {
         }
         PendingSpawn spawn{};
         spawn.slotId = slotId;
+        spawn.model = model;
         pendingSpawns.push_back(std::move(spawn));
         spawnFailed[slotId] = false;
         return true;
@@ -4501,6 +4606,18 @@ void run(void*) {
     TeamBlip teamBlips[3];
     std::uint64_t nextBlipUpdateMs = 0;
     bool dropInCamera = false;              // turn the dynamic camera on once a dropped-in clone exists
+    // Start opens the choice of a character; the player joins with it.
+    struct JoinPick {
+        std::size_t pad;
+        std::size_t player;  // 2 to 4
+        std::uint64_t untilMs;
+        int choice = 0;
+        std::uint16_t buttons = 0xFFFF;  // held when it opened: not a press
+        bool stickArmed = false;
+    };
+    static constexpr std::uint64_t kJoinPickMs = 30000;
+    static constexpr std::uint64_t kJoinModels[] = {0, kModelJason, kModelLucia};
+    std::optional<JoinPick> joinPick;
     bool prevStart[4]{true, true, true, true};  // Start held while loading must not add a player
     bool coopCamPausedForVeh = false;
     std::uint64_t nextCameraAttemptMs = 0;
@@ -4780,27 +4897,64 @@ void run(void*) {
         }
         // Drop-in: Start on a controller that is not playing yet adds that player (up to 4).
         // Only the protagonist's controller reaches the game, so this Start never pauses it.
+        const auto free_join_slot = [&](InputDevice device) {
+            std::array<bool, kMaxClones> busy{};
+            for (std::size_t slot = 0; slot < kMaxClones; ++slot) {
+                busy[slot] = find_active_clone(clones, slot) != clones.end() ||
+                    find_pending_clone(slot) != pendingSpawns.end() || slot_cleaning(slot);
+            }
+            return drop_in_slot(slotPreferences, busy, device);
+        };
+        const auto join = [&](std::size_t pad, std::uint64_t model) {
+            const auto device = kControllerSlots[pad];
+            const auto slot = free_join_slot(device);
+            if (slot >= kMaxClones || !request_create(slot, model)) return;
+            slotPreferences[slot] = {device, false};
+            dropInCamera = true;
+            char line[112];
+            std::snprintf(line, sizeof(line), "story_probe: controller %zu joins as player %zu, character %s",
+                          pad + 1, slot + 2, model ? protagonist_model_name(model) : "as player 1");
+            api->log(line);
+            set_status("A player joined");
+        };
         for (std::size_t pad = 0; pad < kControllerSlots.size(); ++pad) {
             const bool start = padConnected[pad] && (padStates[pad].Gamepad.wButtons & kXInputStart) != 0;
             const auto device = kControllerSlots[pad];
-            if (start && !prevStart[pad] && !legacyDemo && device != primaryPad && !device_in_use(clones, device)) {
-                std::array<bool, kMaxClones> busy{};
-                for (std::size_t slot = 0; slot < kMaxClones; ++slot) {
-                    busy[slot] = find_active_clone(clones, slot) != clones.end() ||
-                        find_pending_clone(slot) != pendingSpawns.end() || slot_cleaning(slot);
-                }
-                const auto slot = drop_in_slot(slotPreferences, busy, device);
-                if (slot < kMaxClones && request_create(slot)) {
-                    slotPreferences[slot] = {device, false};
-                    dropInCamera = true;
-                    char line[80];
-                    std::snprintf(line, sizeof(line), "story_probe: controller %zu pressed Start, player %zu joins",
-                                  pad + 1, slot + 2);
-                    api->log(line);
-                    set_status("A player joined");
-                }
+            if (start && !prevStart[pad] && !joinPick && !legacyDemo && device != primaryPad && !device_in_use(clones, device)) {
+                const auto slot = free_join_slot(device);
+                // The Remote client sees nothing of this window before it has joined: no choice there.
+                if (!menuAvailable || static_cast<int>(pad) == remoteSlot || secondView.bench_active()) join(pad, 0);
+                else if (slot < kMaxClones) joinPick = JoinPick{pad, slot + 2, tNow + kJoinPickMs};
             }
             prevStart[pad] = start;
+        }
+        if (joinPick) {
+            auto& pick = *joinPick;
+            const auto device = kControllerSlots[pick.pad];
+            if (!padConnected[pick.pad] || tNow >= pick.untilMs || device == primaryPad || device_in_use(clones, device) ||
+                (menuAvailable && menu.IsOpen())) {
+                joinPick.reset();
+            } else {
+                const auto& gp = padStates[pick.pad].Gamepad;
+                const auto pressed = static_cast<std::uint16_t>(gp.wButtons & ~pick.buttons);
+                pick.buttons = gp.wButtons;
+                const float x = normalize_stick(gp.sThumbLX, kXInputLeftDeadzone);
+                int step = ((pressed & kXInputDpadRight) ? 1 : 0) - ((pressed & kXInputDpadLeft) ? 1 : 0);
+                if (std::fabs(x) < 0.3f) pick.stickArmed = true;
+                else if (pick.stickArmed && std::fabs(x) > 0.6f) pick.stickArmed = false, step = x > 0.0f ? 1 : -1;
+                constexpr int count = static_cast<int>(std::size(kJoinModels));
+                if (step) {
+                    pick.choice = (pick.choice + step + count) % count;
+                    pick.untilMs = tNow + kJoinPickMs;
+                }
+                if (pressed & kXInputA) {
+                    const auto chosen = pick;
+                    joinPick.reset();
+                    join(chosen.pad, kJoinModels[chosen.choice]);
+                } else if (pressed & kXInputB) {
+                    joinPick.reset();
+                }
+            }
         }
         if (hostRouting && tNow - lastLiveStateMs >= 1000 && !coop_input::LiveStatePath().empty()) {
             lastLiveStateMs = tNow;
@@ -5782,6 +5936,7 @@ void run(void*) {
                     slot.actor = confirmed;
                     slot.slotId = it->slotId;
                     slot.characterName = protagonist_model_name(trainer::ModelOf(confirmed));
+                    if (it->model && trainer::ModelOf(confirmed) == it->model) slot.independentModel = it->model;
                     const auto& preferences = slotPreferences[slot.slotId];
                     if (!legacyDemo) {
                         if (preferences.autoAssignDevice) {
@@ -5929,6 +6084,11 @@ void run(void*) {
             }
         }
 
+        if (menuAvailable && joinPick) {
+            shvi::ui::Submit(menuRenderer, coop_menu::Menu::JoinPrompt(joinPick->player,
+                {trf("character.default", "{0} (Default)", {protagonist_model_name(trainer::ModelOf(player))}), "Jason", "Lucia"},
+                static_cast<std::size_t>(joinPick->choice)));
+        }
         if (menuAvailable && !secondView.bench.hud.empty()) shvi::ui::Submit(menuRenderer, secondView.bench.hud);
         if (clones.empty()) {
             release_protected_drivers();
@@ -6203,6 +6363,7 @@ void run(void*) {
         if (p1AimEngaged) p1AimHoldUntilMs = tNow + 350;
         const bool p1NativeAim = valid(player) && tNow < p1AimHoldUntilMs;
         if (p1NativeAim) nextCameraAttemptMs = 0;
+        secondView.tell_aiming(p1NativeAim);
 #ifdef TWINPORT_TEST_HOOKS
         {   static bool lastP1NativeAim = false;
             if (p1NativeAim != lastP1NativeAim) {
@@ -6882,8 +7043,8 @@ void run(void*) {
             float ownFx = camFx, ownFy = camFy, ownRx = camRx, ownRy = camRy;
             NativeAimFlags ownAim = aimFlags;
             if (secondView.on() && i == 0) {
-                secondView.take_input(in.aimRight, in.aimUp,
-                                      valid(combatVehicle) ? driverCombat.aim : in.aim, in.lookBehindHeld);
+                secondView.take_input(in.aimRight, in.aimUp, !inVeh && in.aim,
+                                      inVeh && (valid(combatVehicle) ? driverCombat.aim : in.aim), in.lookBehindHeld);
                 secondView.basis(ownFx, ownFy, ownRx, ownRy);
                 ownAim.forward = false;  // a fresh aim starts where this player's camera looks, not along the body
             }
@@ -7330,8 +7491,25 @@ void run(void*) {
                 c.wasMoving = false;
                 if (hasMoveRate) A::SET_PED_MOVE_RATE_OVERRIDE(c.actor, 1.0f);
 
+                const bool ownView = secondView.on() && i == 0 && secondView.running && secondView.shown.ok;
                 const Vec3 aimPos = update_free_aim(c, freshAim, in, cpos, camFx, camFy, camRx, camRy, dt, tNow,
-                                                    rules.aimMode, player, clones, c.actor, 0.5f, aimFlags);
+                                                    rules.aimMode, player, clones, c.actor, 0.5f, aimFlags,
+                                                    ownView ? &secondView.shown : nullptr);
+                // As in a vehicle: aiming with empty hands draws a gun.
+                if (in.aim && !c.drewToAim && !is_firearm_weapon(clone_effective_weapon(c, hasGetCurWpn, hasHeldWpn))) {
+                    cycle_clone_weapon(c, c.slotId + 1, hasGiveWpnCol, hasHasWeapon, hasSetWeapon, hasGetCurWpn,
+                                       hasBestWpn, hasHeldWpn);
+                }
+                if (in.aim != c.drewToAim) {
+                    c.drewToAim = in.aim;
+                    const std::uint32_t held = clone_effective_weapon(c, hasGetCurWpn, hasHeldWpn);
+                    const std::uint32_t type = hasAmmoStock && held ? A::GET_PED_AMMO_TYPE_FROM_WEAPON(c.actor, held) : 0;
+                    char line[160];
+                    std::snprintf(line, sizeof(line), "story_probe: P%zu aim=%d fire=%d own view=%d weapon=%08X ammo=%d real=%d",
+                                  c.slotId + 2, in.aim ? 1 : 0, in.fire ? 1 : 0, ownView ? 1 : 0, held,
+                                  type ? A::GET_PED_AMMO_BY_TYPE(c.actor, type) : -1, realAmmo ? 1 : 0);
+                    api->log(line);
+                }
 #ifdef TWINPORT_TEST_HOOKS
                 if (c.lockEvent) {
                     char ev[200];
@@ -7449,6 +7627,7 @@ void run(void*) {
                 continue;
             } else if (c.wasAiming) {
                 c.wasAiming = false;
+                c.drewToAim = false;
                 c.keptLock = c.lastAimLock;
                 c.keptMs = tNow;
                 c.lastAimLock = {};
@@ -7550,6 +7729,13 @@ void run(void*) {
                 const Ref riding = cloneInVehList[0] && hasGetVehUsing
                     ? A::GET_VEHICLE_PED_IS_USING(clones[0].actor, false) : Ref{};
                 const Ref seen = valid(riding) ? riding : clones[0].actor;
+                if (hasCamCoord && hasCamRot && hasCamFov && gameplayView && !cinematicView && finite(ppos)) {
+                    const Vec3 around = valid(playerVehicle) ? A::GET_ENTITY_COORDS(playerVehicle, true) : ppos;
+                    secondView.learn(
+                        view_hud::from_rotation(A::GET_GAMEPLAY_CAM_COORD(), A::GET_GAMEPLAY_CAM_ROT(2), A::GET_GAMEPLAY_CAM_FOV()),
+                        Vec3{around.x, around.y, around.z + (playerInVeh ? SecondView::kRideAnchor : SecondView::kFootAnchor)},
+                        p1AimEngaged, playerInVeh, dt);
+                }
                 secondView.canProbe = hasShapeTest && (valid(riding) || !cloneInVehList[0]);
                 secondView.probeIgnore = seen;
                 secondView.update(clonePositions[0], hasGetHeading ? A::GET_ENTITY_HEADING(seen) : 0.0f, hasGetHeading, dt,
@@ -7834,7 +8020,9 @@ void run(void*) {
                     // The cross sits where the player aims; their target, if any, wears their colour.
                     if (c.wasAiming && c.slotId < 3) {
                         const bool held = valid(c.shotTarget) && A::DOES_ENTITY_EXIST(c.shotTarget);
-                        if (!held) append_aim_reticle(c.aimLine, kCloneColors[c.slotId], kCloneTags[c.slotId], false);
+                        const bool centred = multiView && vi == 1 && !(ci < cloneInVehList.size() && cloneInVehList[ci]);
+                        if (centred) coop_menu::Menu::AppendReticle(reticles, 0.5f * W, 0.5f * H, {255, 255, 255, 230}, "");
+                        else if (!held) append_aim_reticle(c.aimLine, kCloneColors[c.slotId], kCloneTags[c.slotId], false);
                         const Vec3 tp = held ? target_aim_point(c.shotTarget, hasHumanPed) : Vec3{};
                         float sx = 0.0f, sy = 0.0f;
                         if (held && in_picture(tp, sx, sy)) {
