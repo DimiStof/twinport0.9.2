@@ -2327,7 +2327,6 @@ impl HostPipeline {
                 card_name: std::sync::OnceLock::new(),
                 group_base,
                 group_corner,
-                partial,
             });
         }
         let Some(g) = g else {
@@ -2383,6 +2382,7 @@ impl HostPipeline {
                 root,
                 pso_unk,
                 root_unk,
+                partial: bound.last().is_some_and(|s| crate::coopview::partial_program(&s.shader.hash)), // TwinPort
                 stages: bound,
                 name: format!("{shaders:?}").into(),
                 slots: 0,

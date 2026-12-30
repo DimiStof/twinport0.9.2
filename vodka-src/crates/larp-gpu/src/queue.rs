@@ -1510,7 +1510,7 @@ extern "system" fn present(
             if crate::coopview::diverted(crate::coopview::present_view()) {
                 let reflex = crate::reflex::present_prepare();
                 host.read_view(&texture, frame);
-                crate::reflex::present_finish(reflex);
+                drop(reflex); // TwinPort: consume the PresentFrame guard.
             } else {
             // The remaining planes, laid over the base plane in order.
             let over: Vec<_> = all

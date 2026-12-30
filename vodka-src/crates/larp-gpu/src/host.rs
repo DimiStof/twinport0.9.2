@@ -22662,6 +22662,7 @@ impl Meter {
             back_copies: HitchCopies::default(),
             caption: None,
             plots: Plots::new(),
+            frames_since_log: 0,
         }
     }
 

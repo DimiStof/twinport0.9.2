@@ -3073,7 +3073,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
                 Some([[_, _, w, h], [_, _, ow, oh]]) => ([w, h], FeatureRequest { render: [w, h], output: [ow, oh], ..request }),
                 None => (render, request),
             };
-            let (feature, made) = ensure_feature(ngx, ctx, slot, raw, sr_render, request);
+            let (feature, made) = ensure_feature(ngx, ctx, slot, raw, request);
             let Some(feature) = feature else {
                 if made {
                     state.after_foreign(list);
