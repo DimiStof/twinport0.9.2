@@ -53,6 +53,7 @@ int driveStocks[2]{}, driveShots = 0, driveWrites = 0, driveReloads = 0;
 bool driveProbePending = false, debitInRay = false;
 Ref driveBlocker{}, drivingShooter{};
 
+Ref driveProbeLeavesOut{};
 std::uint64_t* driver_ammo_native_call() {
     result[0] = result[1] = 0;
     if (hash == shvi_engine_hash("GET_PED_AMMO_TYPE_FROM_WEAPON")) {
@@ -66,6 +67,7 @@ std::uint64_t* driver_ammo_native_call() {
         ++driveReloads;
     } else if (hash == shvi_engine_hash("START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE")) {
         result[0] = 1;
+        driveProbeLeavesOut = {args.at(5), args.at(6)};
     } else if (hash == shvi_engine_hash("GET_SHAPE_TEST_RESULT")) {
         result[0] = driveProbePending ? 1 : 2;
         if (valid(driveBlocker)) {
@@ -471,9 +473,6 @@ int main() {
                               false, false, true, false, true, false, realAmmo,
                               player, drivers, true, vehicle);
         };
-        driveBlocker = vehicle;
-        fire(0, 1000, true);
-        expect(!driveShots && !driveWrites, "Do not fire through the own vehicle.");
         driveBlocker = drivers[1].actor;
         fire(0, 1300, true);
         expect(!driveShots && !driveWrites, "Do not fire through a teammate.");
@@ -486,6 +485,7 @@ int main() {
         expect(driveShots == 1 && same(drivingShooter, drivers[0].actor) &&
                driveStocks[0] == 2 && driveStocks[1] == 2 && driveWrites == 1,
                "Credit the driver and debit only its stock of the same ammo type.");
+        expect(same(driveProbeLeavesOut, vehicle), "A shot leaves by the window: the own vehicle does not stop it.");
         debitInRay = true;
         fire(1, 1900, true);
         debitInRay = false;

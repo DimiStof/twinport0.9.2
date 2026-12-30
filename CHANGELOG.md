@@ -11,8 +11,9 @@
 - **Split screen, player 1's crosshair**: it was drawn on the line between the two halves. While player 1 aims, it is now in the middle of their half.
 - **Split screen, player 2's camera**: placed as player 1's (distance, shoulder, field of view), on foot, aiming and in a vehicle.
 - **Split screen, player 2's aim**: on foot, LT brings the camera over the shoulder, the right stick aims it and RT shoots at the middle of the view. The automatic lock is no longer used there; the Assisted mode still corrects near misses. Aiming with empty hands draws a gun.
-- **Joining**: START opens a choice of character (as player 1, Jason or Lucia).
-- **The real second protagonist**: a player who picks the other protagonist plays the game's own character, with their clothes and hair, when the story leaves them free; otherwise a copy. They go back where they stood when the player leaves.
+- **Joining**: START opens a choice of character (the other protagonist, or a copy of player 1).
+- **Jason and Lucia together**: player 2 plays the other protagonist by default, the game's own character with their clothes and hair, also when they already stand beside player 1; a copy when the story keeps them away. The game's own "partners in free roam" speech relationship is on for both. Player 2 starts an interaction with player 1 with D-pad up (friendly) or down (not).
+- **Story missions**: a cutscene, a black screen or a change of protagonist shows one whole picture and leaves the actors to the game; the split comes back after. When the story takes the partner away, player 2 goes on as a copy, and takes the real one again once they stand beside player 1. When player 1 becomes the other protagonist, player 2 changes too.
 - **Split screen, light**: Ray Reconstruction keeps one history for each view (it had one for both), and so does the game's light level (`TWINPORT_SPLIT_LUX=0` turns that off). Two mistakes of the port to 0.9.2 are fixed: replaced shaders ran over a part of the picture only, and the light history was never recorded.
 - **Split screen, interface**: a minimap at 60 % in both halves (`TWINPORT_MINIMAP=width,height,size` in percent changes it), and player 1's weapon wheel fits their half.
 - **Pickups**: every object near a player is looked at, not only the first 128 of the world.

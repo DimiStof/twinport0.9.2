@@ -347,6 +347,9 @@ struct CloneSlot {
     Ref persChar{};
     // The game's own second protagonist, with their clothes and hair: given back where they stood, never deleted.
     bool borrowed = false;
+    bool borrowedTaken = false;          // the story took them back: nothing to give back
+    std::uint64_t lostSinceMs = 0;       // hidden or sent away by the story since then
+    std::uint64_t regroupAtMs = 0;       // after a respawn: beside player 1 by then, or brought there
     bool borrowedVisible = true;
     Vec3 borrowedHome{};
     std::uint64_t independentModel = 0;
@@ -4468,6 +4471,9 @@ void run(void*) {
     const auto release_actor = [&](const CloneSlot& clone, bool recreate) {
         removals.push_back({clone, recreate, false, false, now_ms() + 12000});
     };
+    const bool hasPlayerSwitch = has("IS_PLAYER_SWITCH_IN_PROGRESS");
+    const bool hasSpeechBond = has("_PED_APPLY_SPEECH_RELATIONSHIP") && has("_PED_REMOVE_SPEECH_RELATIONSHIP");
+    const bool hasTalkLook = has("SET_PED_CAN_USE_AUTO_CONVERSATION_LOOKAT");
     const bool hasFreeze = has("FREEZE_ENTITY_POSITION");
     const auto give_back = [&](Ref ped, Vec3 home, bool visible, std::uint32_t group, std::uint32_t groupDefault) {
         if (hasClearTask) A::CLEAR_PED_TASKS(ped, false, false);
@@ -4491,7 +4497,7 @@ void run(void*) {
         if (!exists) return true;
         if (clone.borrowed) {
             // Player 1 may have switched to them meanwhile: then they are where they should be.
-            if (!same(actor, A::PLAYER_PED_ID()))
+            if (!clone.borrowedTaken && !same(actor, A::PLAYER_PED_ID()))
                 give_back(actor, clone.borrowedHome, clone.borrowedVisible, clone.npcRelationship, clone.npcDefaultRelationship);
             return true;
         }
@@ -4677,7 +4683,12 @@ void run(void*) {
         bool stickArmed = false;
     };
     static constexpr std::uint64_t kJoinPickMs = 30000;
-    static constexpr std::uint64_t kJoinModels[] = {0, kModelJason, kModelLucia};
+    // Jason and Lucia play together: the other protagonist first, then a copy of player 1.
+    static const auto join_models = [](Ref player) {
+        const auto one = trainer::ModelOf(player);
+        return one == kModelLucia ? std::array<std::uint64_t, 2>{kModelJason, kModelLucia}
+                                  : std::array<std::uint64_t, 2>{kModelLucia, kModelJason};
+    };
     std::optional<JoinPick> joinPick;
     std::array<bool, kMaxClones> joinedAs{};  // this slot's pending player chose who to be
     bool prevStart[4]{true, true, true, true};  // Start held while loading must not add a player
@@ -4733,6 +4744,18 @@ void run(void*) {
     };
     // A player who has just become a copy of the other protagonist: take the real one instead, if the story lets us.
     std::optional<std::size_t> wantReal;
+    std::string realAnswer;               // the last answer, logged when it changes
+    std::uint64_t nextPartnerLookMs = 0;
+    // The story shows a scene of its own (a cutscene, a change of protagonist, a black screen): one whole
+    // picture, and nobody but the game moves the actors.
+    bool storyScene = false;
+    std::uint64_t sceneSinceMs = 0;
+    // Player 1 and the real second protagonist play together: the game's own "partners in free roam" speech
+    // relationship is on for both, as its script does, so they talk to each other.
+    Ref partnerA{}, partnerB{};
+    std::uint64_t interactUntilMs = 0, interactAnswerMs = 0;
+    bool interactNegative = false;
+    std::uint16_t partnerButtons = 0xFFFF;
     std::optional<StorySwap> storySwap;
     std::string appearanceMessage;
     KeyEdge appearanceConfirm{shvi::ui::vk::Return};
@@ -4990,7 +5013,7 @@ void run(void*) {
             if (start && !prevStart[pad] && !joinPick && !legacyDemo && device != primaryPad && !device_in_use(clones, device)) {
                 const auto slot = free_join_slot(device);
                 // The Remote client sees nothing of this window before it has joined: no choice there.
-                if (!menuAvailable || static_cast<int>(pad) == remoteSlot || secondView.bench_active()) join(pad, 0);
+                if (!menuAvailable || static_cast<int>(pad) == remoteSlot || secondView.bench_active()) join(pad, join_models(player)[0]);
                 else if (slot < kMaxClones) joinPick = JoinPick{pad, slot + 2, tNow + kJoinPickMs};
             }
             prevStart[pad] = start;
@@ -5009,7 +5032,7 @@ void run(void*) {
                 int step = ((pressed & kXInputDpadRight) ? 1 : 0) - ((pressed & kXInputDpadLeft) ? 1 : 0);
                 if (std::fabs(x) < 0.3f) pick.stickArmed = true;
                 else if (pick.stickArmed && std::fabs(x) > 0.6f) pick.stickArmed = false, step = x > 0.0f ? 1 : -1;
-                constexpr int count = static_cast<int>(std::size(kJoinModels));
+                constexpr int count = 2;
                 if (step) {
                     pick.choice = (pick.choice + step + count) % count;
                     pick.untilMs = tNow + kJoinPickMs;
@@ -5017,7 +5040,7 @@ void run(void*) {
                 if (pressed & kXInputA) {
                     const auto chosen = pick;
                     joinPick.reset();
-                    join(chosen.pad, kJoinModels[chosen.choice]);
+                    join(chosen.pad, join_models(player)[static_cast<std::size_t>(chosen.choice)]);
                 } else if (pressed & kXInputB) {
                     joinPick.reset();
                 }
@@ -5048,8 +5071,16 @@ void run(void*) {
                 ++it;
                 continue;
             }
+            // Player 1 has become the protagonist player 2 was playing: player 2 takes the other one.
+            const bool switched = it->borrowed && valid(it->actor) && same(it->actor, A::PLAYER_PED_ID());
+            const auto slot = it->slotId;
+            const auto other = it->independentModel == kModelJason ? kModelLucia : kModelJason;
             it = clones.erase(it);
             pruned = true;
+            if (switched && request_create(slot, other)) {
+                joinedAs[slot] = true;
+                api->log("story_probe: protagonist changed, player 2 takes the other one");
+            }
         }
         if (g_demoTarget && (!has_main_device() ||
             find_active_clone(clones, g_demoTarget - 1) == clones.end())) {
@@ -5661,7 +5692,7 @@ void run(void*) {
             }
         }
 
-        if (wantReal && !storySwap) {
+        if (wantReal && !storySwap && !storyScene) {
             const std::size_t slot = *wantReal;
             wantReal.reset();
             const auto target = find_active_clone(clones, slot);
@@ -5676,12 +5707,16 @@ void run(void*) {
                 : hasIsDead && A::IS_ENTITY_DEAD(other) ? "dead"
                 : hasInVeh && (A::IS_PED_IN_ANY_VEHICLE(other, false, false, true) ||
                                A::IS_PED_IN_ANY_VEHICLE(target->actor, false, false, true)) ? "in a vehicle" : nullptr;
-            // Near player 1 they are part of the scene (a mission together): leave them to the story.
-            const Vec3 home = no ? Vec3{} : A::GET_ENTITY_COORDS(other, true);
-            if (!no && (!finite(home) || dist_sq(home, me) < 150.0f * 150.0f)) no = "with player 1";
-            char line[160];
-            std::snprintf(line, sizeof(line), "story_probe: real protagonist for player %zu: %s", slot + 2, no ? no : "asked");
-            api->log(line);
+            // Already with player 1 (met in free roam, or a mission together): played from there, and left there.
+            Vec3 home = no ? Vec3{} : A::GET_ENTITY_COORDS(other, true);
+            if (!no && (!finite(home) || dist_sq(home, me) < 150.0f * 150.0f)) home = Vec3{NAN, NAN, NAN};
+            if (no && std::strcmp(no, "in a vehicle") == 0) wantReal = slot;  // once out of it
+            if (realAnswer != (no ? no : "asked")) {
+                realAnswer = no ? no : "asked";
+                char line[160];
+                std::snprintf(line, sizeof(line), "story_probe: real protagonist for player %zu: %s", slot + 2, realAnswer.c_str());
+                api->log(line);
+            }
             if (!no) {
                 StorySwap swap{slot, target->actor, Ref{}, other, false, home, protagonist_model_name(target->independentModel), 0, tNow};
                 swap.borrowed = true;
@@ -5761,10 +5796,39 @@ void run(void*) {
                 storySwap.reset();
             }
         }
+        // The real partner, when the story takes them (hidden, or sent away): player 2 goes on as a copy. A copy
+        // takes the real one's place again once they stand beside player 1, in a mission or out of one.
+        if (!storyScene && !storySwap && tNow >= nextPartnerLookMs) {
+            nextPartnerLookMs = tNow + 500;
+            static const bool hasSecond = has("VI_GET_SECONDARY_PLAYER_PED");
+            for (auto& c : clones) {
+                if (c.borrowed && c.storyCheckUntilMs == 0) {
+                    const Vec3 at = A::GET_ENTITY_COORDS(c.actor, true);
+                    const bool lost = (hasIsVisible && !A::IS_ENTITY_VISIBLE(c.actor)) || !finite(at) || at.z > 1500.0f;
+                    if (!lost) c.lostSinceMs = 0;
+                    else if (!c.lostSinceMs) c.lostSinceMs = tNow;
+                    else if (tNow - c.lostSinceMs >= 1500) {
+                        c.borrowedTaken = true;
+                        api->log("story_probe: the story took the real partner back, player goes on as a copy");
+                        request_remove(c.slotId, true);
+                        break;
+                    }
+                } else if (!c.borrowed && c.independentModel && hasSecond && !wantReal && !c.isDowned) {
+                    const Ref other = A::VI_GET_SECONDARY_PLAYER_PED();
+                    if (!valid(other) || !A::DOES_ENTITY_EXIST(other) || is_already_tracked(other) ||
+                        trainer::ModelOf(other) != c.independentModel || (hasIsVisible && !A::IS_ENTITY_VISIBLE(other))) continue;
+                    const Vec3 at = A::GET_ENTITY_COORDS(other, true), me = A::GET_ENTITY_COORDS(player, true);
+                    if (finite(at) && finite(me) && dist_sq(at, me) < 40.0f * 40.0f) {
+                        wantReal = c.slotId;
+                        nextPartnerLookMs = tNow + 5000;
+                    }
+                }
+            }
+        }
         // A story character that the game hides right after the change: back to the Jason clone.
         for (auto& c : clones) {
             if ((!valid(c.persChar) && !c.borrowed) || c.storyCheckUntilMs == 0) continue;
-            if (tNow >= c.storyCheckUntilMs) { c.storyCheckUntilMs = 0; continue; }
+            if (storyScene || tNow >= c.storyCheckUntilMs) { c.storyCheckUntilMs = 0; continue; }
             if (!hasIsVisible || A::IS_ENTITY_VISIBLE(c.actor)) continue;
             const std::size_t slot = c.slotId;
             char line[160];
@@ -6176,6 +6240,10 @@ void run(void*) {
             } else {
                 for (int i = 0; i < static_cast<int>(clones.size()); ++i) {
                     auto& c = clones[i];
+                    if (c.borrowed && !manualBring && !c.isDowned) {
+                        c.regroupAtMs = tNow + 4000;  // a mission puts them where it wants: only if it did not
+                        continue;
+                    }
                     if (c.isDowned) {
                         // The team respawns together: a downed player stands up again beside player 1.
                         if (autoRespawnBring) revive_clone(c, player, false);
@@ -6205,11 +6273,13 @@ void run(void*) {
 
         if (menuAvailable && joinPick) {
             shvi::ui::Submit(menuRenderer, coop_menu::Menu::JoinPrompt(joinPick->player,
-                {trf("character.default", "{0} (Default)", {protagonist_model_name(trainer::ModelOf(player))}), "Jason", "Lucia"},
+                {protagonist_model_name(join_models(player)[0]), protagonist_model_name(join_models(player)[1])},
                 static_cast<std::size_t>(joinPick->choice)));
         }
         if (menuAvailable && !secondView.bench.hud.empty()) shvi::ui::Submit(menuRenderer, secondView.bench.hud);
         if (clones.empty()) {
+            storyScene = false;
+            sceneSinceMs = 0;
             release_protected_drivers();
             passengerEntry.redirect(false);
             passengerEntry.take_request();
@@ -6482,6 +6552,77 @@ void run(void*) {
         if (p1AimEngaged) p1AimHoldUntilMs = tNow + 350;
         const bool p1NativeAim = valid(player) && tNow < p1AimHoldUntilMs;
         if (p1NativeAim) nextCameraAttemptMs = 0;
+        const bool switching = hasPlayerSwitch && A::IS_PLAYER_SWITCH_IN_PROGRESS();
+        const bool sceneNow = !screenFadedIn || switching ||
+            (hasGameplayView && !gameplayView && !cinematicView && !p1AimEngaged && !protDeadOrBusted);
+        if (!sceneNow) sceneSinceMs = 0;
+        else if (!sceneSinceMs) sceneSinceMs = tNow;
+        const bool sceneWas = storyScene;
+        storyScene = sceneNow && tNow - sceneSinceMs >= 250;
+        if (storyScene != sceneWas) {
+            api->log(storyScene ? "story_probe: story scene, one picture and the game's actors" : "story_probe: story scene over, split again");
+            for (auto& c : clones) {
+                // A copy would stand beside the real one in the scene.
+                if (!c.borrowed && hasSetVisible) A::SET_ENTITY_VISIBLE(c.actor, !storyScene);
+                if (c.borrowed) {
+                    if (hasBlockAI) A::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(c.actor, !storyScene);
+                    if (hasKeepTask) A::SET_PED_KEEP_TASK(c.actor, !storyScene);
+                    if (hasAmbientAnims) A::SET_PED_CAN_PLAY_AMBIENT_ANIMS(c.actor, storyScene);
+                }
+                c.wasMoving = c.wasAiming = false;
+                c.lastTaskHdgRad = -10.0f;
+                c.lastAimLock = {};
+                c.shotTarget = {};
+                c.weaponWheel = {};
+                clear_clone_veh_target(c);
+            }
+        }
+        {   // Player 1 and the real partner, together.
+            const auto partner = std::find_if(clones.begin(), clones.end(), [](const CloneSlot& c) { return c.borrowed && !c.isDowned; });
+            const Ref a = partner != clones.end() ? player : Ref{}, b = partner != clones.end() ? partner->actor : Ref{};
+            constexpr std::uint32_t kPartners = 0x08B0B06Au;  // partnerfreeroam
+            if (hasSpeechBond && (!same(a, partnerA) || !same(b, partnerB))) {
+                for (const Ref old : {partnerA, partnerB})
+                    if (valid(old) && A::DOES_ENTITY_EXIST(old)) A::_PED_REMOVE_SPEECH_RELATIONSHIP(old, kPartners);
+                for (const Ref now : {a, b}) {
+                    if (!valid(now)) continue;
+                    A::_PED_APPLY_SPEECH_RELATIONSHIP(now, kPartners);
+                    if (hasTalkLook) A::SET_PED_CAN_USE_AUTO_CONVERSATION_LOOKAT(now, true);
+                }
+                partnerA = a;
+                partnerB = b;
+                api->log(valid(b) ? "story_probe: Jason and Lucia are together" : "story_probe: Jason and Lucia are no longer together");
+            }
+            // The game offers its interaction to player 1 only. D-pad up (friendly) or down (not) from player 2 turns
+            // them to each other and presses player 1's own buttons for it.
+            const auto slot = partner != clones.end()
+                ? std::find(kControllerSlots.begin(), kControllerSlots.end(), partner->device) : kControllerSlots.end();
+            const std::uint16_t held = slot != kControllerSlots.end() && padConnected[slot - kControllerSlots.begin()]
+                ? static_cast<std::uint16_t>(padStates[slot - kControllerSlots.begin()].Gamepad.wButtons) : 0xFFFF;
+            const auto pressed = static_cast<std::uint16_t>(held & ~partnerButtons);
+            partnerButtons = held;
+            const Vec3 bp = valid(b) ? A::GET_ENTITY_COORDS(b, true) : Vec3{NAN, NAN, NAN};
+            const bool near = finite(bp) && finite(ppos) && dist_sq(bp, ppos) < 5.0f * 5.0f;
+            if ((pressed & (kXInputDpadUp | kXInputDpadDown)) && near && !storyScene && !muteForMenu && !menu.IsOpen() &&
+                !p1AimEngaged && !playerInVeh && tNow >= interactUntilMs) {
+                interactNegative = (pressed & kXInputDpadDown) != 0;
+                interactUntilMs = tNow + 1600;
+                interactAnswerMs = tNow + 700;
+                if (has("TASK_TURN_PED_TO_FACE_ENTITY")) {
+                    A::TASK_TURN_PED_TO_FACE_ENTITY(b, player, 1500, 0.0f, 0.0f, 0.0f);
+                    A::TASK_TURN_PED_TO_FACE_ENTITY(player, b, 700, 0.0f, 0.0f, 0.0f);
+                }
+                api->log("story_probe: player 2 starts an interaction");
+            }
+            if (tNow < interactUntilMs) {
+                if (!near || storyScene || !hasSetCtrlVal) interactUntilMs = 0;
+                else {
+                    A::SET_CONTROL_VALUE_NEXT_FRAME(0, 0xF8982F00u /* INPUT_INTERACT_LOCKON */, 1.0f);
+                    if (tNow >= interactAnswerMs && tNow < interactAnswerMs + 250)
+                        A::SET_CONTROL_VALUE_NEXT_FRAME(0, joaat(interactNegative ? "INPUT_INTERACT_LOCKON_NEG" : "INPUT_INTERACT_LOCKON_POS"), 1.0f);
+                }
+            }
+        }
         secondView.tell_interface(p1NativeAim, !menuBlocksGameplay && hasControlPressed &&
             A::IS_CONTROL_PRESSED(0, joaat("INPUT_SELECT_WEAPON")));
 #ifdef TWINPORT_TEST_HOOKS
@@ -6631,7 +6772,7 @@ void run(void*) {
             ? coopCam.lookAt
             : Vec3{ppos.x, ppos.y, ppos.z + 0.55f};
 
-        if (tNow - lastAiLockMs >= 1000) {
+        if (!storyScene && tNow - lastAiLockMs >= 1000) {
             lastAiLockMs = tNow;
             // Give player 1 back to friendly fire once nobody shares the team (or the player ped changed).
             if (valid(ffPlayer) && (clones.empty() || !same(ffPlayer, player))) {
@@ -6973,6 +7114,13 @@ void run(void*) {
         }
         for (std::size_t i = 0; i < clones.size(); ++i) {
             auto& c = clones[i];
+            if (storyScene) continue;  // the game plays its scene: no order to anyone
+            if (c.regroupAtMs && tNow >= c.regroupAtMs) {
+                c.regroupAtMs = 0;
+                const Vec3 spot = spot_near_player(player, hasForward, static_cast<int>(c.slotId));
+                if (finite(clonePositions[i]) && finite(ppos) && finite(spot) && dist_sq(clonePositions[i], ppos) > 60.0f * 60.0f)
+                    A::SET_ENTITY_COORDS(c.actor, spot, false, false, false, false, -1.0f);
+            }
 
             // Keep downed clones dead until the player manually revives them from the Co-op menu
             // (reviving uses RESURRECT_PED on the exact same entity, preserving any stolen NPC skin).
@@ -7859,7 +8007,8 @@ void run(void*) {
             }
         }
 
-        if (secondView.on()) {
+        if (storyScene) secondView.stop();
+        else if (secondView.on()) {
 #ifdef TWINPORT_LABS_KEYS
             // Labs only: F11 and its variants switch to layouts kept out of the public alpha (side by side).
             secondView.poll_layout_key();
@@ -7892,7 +8041,7 @@ void run(void*) {
         // Draw overhead player badges (anchored to exact skel_head bone), lock-on reticles, and break-free prompts.
         // With TwinPort's independent views each view gets its own HUD, projected with its own camera and
         // drawn in its own picture; the classic coop keeps one view and the title's own projection.
-        if (menuAvailable && !menu.IsOpen() && hasScreenCoord) {
+        if (menuAvailable && !menu.IsOpen() && hasScreenCoord && !storyScene) {
             shvi::ui::DrawList window;
             constexpr std::int32_t kSkelHeadHash = static_cast<std::int32_t>(0x34C53E77u); // skel_head in build 1794606036
             // Health of each player, read once per frame for the badges and the corner panel.
