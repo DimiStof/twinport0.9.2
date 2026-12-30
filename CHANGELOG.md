@@ -12,6 +12,14 @@
 - **Split screen, player 2's camera**: placed as player 1's (distance, shoulder, field of view), on foot, aiming and in a vehicle.
 - **Split screen, player 2's aim**: on foot, LT brings the camera over the shoulder, the right stick aims it and RT shoots at the middle of the view. The automatic lock is no longer used there; the Assisted mode still corrects near misses. Aiming with empty hands draws a gun.
 - **Joining**: START opens a choice of character (as player 1, Jason or Lucia).
+- **The real second protagonist**: a player who picks the other protagonist plays the game's own character, with their clothes and hair, when the story leaves them free; otherwise a copy. They go back where they stood when the player leaves.
+- **Split screen, light**: Ray Reconstruction keeps one history for each view (it had one for both), and so does the game's light level (`TWINPORT_SPLIT_LUX=0` turns that off). Two mistakes of the port to 0.9.2 are fixed: replaced shaders ran over a part of the picture only, and the light history was never recorded.
+- **Split screen, interface**: a minimap at 60 % in both halves (`TWINPORT_MINIMAP=width,height,size` in percent changes it), and player 1's weapon wheel fits their half.
+- **Pickups**: every object near a player is looked at, not only the first 128 of the world.
+- **Reload**: RB, or B with nothing to pick up, really fills the magazine, on foot and as a passenger.
+- **Vehicles**: driver and passenger aim with their own view and shoot through their window; their own car no longer stops the shots.
+- **Fighting each other**: the friendly fire rule is on the menu's first page, and lets players punch each other too.
+- **Hands**: the aim task is given less often and no longer raises the arms again each time.
 
 ## 1.0.0
 

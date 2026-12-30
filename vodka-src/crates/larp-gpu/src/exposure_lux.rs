@@ -39,10 +39,11 @@ fn count(what: usize) {
     }
 }
 
-/// Only with `TWINPORT_SPLIT_LUX=1`: no measurable gain in the finished picture yet (22 Dec 2026).
+/// Not with `TWINPORT_SPLIT_LUX=0`. It showed no measurable gain with two players side by side
+/// (22 Dec 2026); it matters when one stands in the light and the other in the dark.
 pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("TWINPORT_SPLIT_LUX").as_deref() == Ok("1"))
+    *ENABLED.get_or_init(|| std::env::var("TWINPORT_SPLIT_LUX").as_deref() != Ok("0"))
 }
 
 #[derive(Clone)]

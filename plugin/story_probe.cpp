@@ -345,6 +345,10 @@ struct CloneSlot {
     InputDevice device = InputDevice::None;
     bool usesNpcAppearance = false;
     Ref persChar{};
+    // The game's own second protagonist, with their clothes and hair: given back where they stood, never deleted.
+    bool borrowed = false;
+    bool borrowedVisible = true;
+    Vec3 borrowedHome{};
     std::uint64_t independentModel = 0;
     std::string characterName = "Default";
     std::uint64_t storyCheckUntilMs = 0;  // a story character must stay visible until then, or P2 goes back to Jason
@@ -388,6 +392,7 @@ struct CloneSlot {
     std::uint32_t lastEquippedWeapon = 0;
     std::uint32_t pendingEquipWeapon = 0;
     std::uint64_t pendingEquipUntilMs = 0;
+    std::uint64_t lastEquipTryMs = 0;
     std::vector<std::uint32_t> extraWeapons;
     std::uint32_t clipWeapon = 0;
     int clipAmmoLeft = 0;
@@ -1221,14 +1226,16 @@ struct SecondView {
     std::int32_t lastResult = 0;
     using SplitLayout = void (*)(unsigned, unsigned);
     SplitLayout setLayout = nullptr;
-    // The first player aims: the runner puts the game's crosshair in the middle of their half.
-    using Aiming = void (*)(unsigned);
-    Aiming setAiming = nullptr;
-    int toldAiming = -1;
-    void tell_aiming(bool aiming) {
-        if (!setAiming || toldAiming == static_cast<int>(aiming)) return;
-        toldAiming = aiming;
-        setAiming(aiming ? 1u : 0u);
+    // How the runner shows the game's interface in the split: 1 the first player aims (crosshair in the middle
+    // of their half), 2 a smaller minimap in both halves, 4 their weapon wheel is open (it fits their half).
+    using Interface = void (*)(unsigned);
+    Interface setInterface = nullptr;
+    unsigned toldInterface = ~0u;
+    void tell_interface(bool aiming, bool wheel) {
+        const unsigned bits = (aiming ? 1u : 0u) | 2u | (wheel ? 4u : 0u);
+        if (!setInterface || toldInterface == bits) return;
+        toldInterface = bits;
+        setInterface(bits);
     }
     unsigned layout = 1;  // 0 viewer, 1 top and bottom, 2 side by side
     bool wholeViews = false;
@@ -1328,8 +1335,8 @@ struct SecondView {
             setLayout = reinterpret_cast<SplitLayout>(
                 GetProcAddress(GetModuleHandleA(nullptr), "vodka_coop_split_layout"));
             if (setLayout) setLayout(runner_layout(), runner_flags(keepHistory));
-            setAiming = reinterpret_cast<Aiming>(GetProcAddress(GetModuleHandleA(nullptr), "vodka_coop_aiming"));
-            if (!setAiming) shvi::api()->log("story_probe: this vodka-coop.exe cannot centre P1's crosshair in the split");
+            setInterface = reinterpret_cast<Interface>(GetProcAddress(GetModuleHandleA(nullptr), "vodka_coop_interface"));
+            if (!setInterface) shvi::api()->log("story_probe: this vodka-coop.exe cannot arrange the interface in the split");
             char line[256];
             std::snprintf(line, sizeof(line),
                           "story_probe: TwinPort second view asked, one tick in %d, layout %u%s%s%s (%s, runner %s)", period,
@@ -1413,13 +1420,13 @@ struct SecondView {
         layoutKeyWasDown = down;
     }
 
-    // The second player's sticks this tick. The right stick turns the camera, more finely while aiming on
-    // foot: the shot goes to the middle of the view. `twinStick`: it turns the weapon alone (at the wheel).
-    void take_input(float right, float up, bool aiming, bool twinStick, bool behind) {
-        const auto fine = [&](float v) { return twinStick ? 0.0f : aiming ? v * (0.25f + 0.35f * std::fabs(v)) : v; };
+    // The second player's sticks this tick. The right stick turns the camera, more finely while aiming, on
+    // foot or from a vehicle: the shot goes to the middle of the view.
+    void take_input(float right, float up, bool aiming, bool behind) {
+        const auto fine = [&](float v) { return aiming ? v * (0.25f + 0.35f * std::fabs(v)) : v; };
         stickRight = fine(right);
         stickUp = fine(up);
-        aimHeld = aiming || twinStick;
+        aimHeld = aiming;
         behindHeld = behind && !aiming;
         stickFresh = true;
     }
@@ -1461,7 +1468,9 @@ struct SecondView {
         const bool aimRig = aimHeld && !inVehicle;
         const Vec3 desired{target.x, target.y, target.z + (inVehicle ? kRideAnchor : kFootAnchor)};
         lookAt = lerp_vec3(lookAt, desired, 1.0f - std::exp((inVehicle || aimRig ? -30.0f : -12.0f) * dt));
-        const Rig& to = inVehicle ? ride : aimRig ? aim : walk;
+        // Aiming from a vehicle: closer and beside it, so the car does not fill the middle of the view.
+        const Rig lean{ride.back * 0.65f, 0.9f, std::max(ride.rise, 0.5f), aim.fov + 8.0f};
+        const Rig& to = inVehicle ? (aimHeld ? lean : ride) : aimRig ? aim : walk;
         const float move = radius > 0.0f ? 1.0f - std::exp(-12.0f * dt) : 1.0f;
         rig.back += (to.back - rig.back) * move;
         rig.side += (to.side - rig.side) * move;
@@ -2805,6 +2814,7 @@ void cycle_clone_weapon(CloneSlot& c, std::size_t cloneNumber, bool hasGiveColle
 }
 
 bool is_teammate(Ref ped, Ref player, const std::vector<CloneSlot>& clones, Ref ignorePed);
+bool g_friendlyFire = false;  // the co-op rule: players can hurt each other
 
 void resolve_aim_direction(Ref self, float stickRight, float stickUp,
                            float camFx, float camFy, float camRx, float camRy,
@@ -2857,7 +2867,7 @@ std::vector<Ref> world_peds() {
 
 Ref find_combat_target(Ref self, Vec3 selfPos, float aimDx, float aimDy, float maxRange,
                        Ref player, const std::vector<CloneSlot>& clones, bool hasIsDead,
-                       Ref excludeTarget = {}, bool anyDirectionUpClose = true) {
+                       Ref excludeTarget = {}, bool anyDirectionUpClose = true, bool mates = false) {
     const std::vector<Ref> peds = world_peds();
     const int n = static_cast<int>(peds.size());
     Ref best{};
@@ -2865,7 +2875,7 @@ Ref find_combat_target(Ref self, Vec3 selfPos, float aimDx, float aimDy, float m
     for (int i = 0; i < n && i < static_cast<int>(peds.size()); ++i) {
         Ref p = peds[i];
         if (!valid(p) || same(p, self) || (valid(excludeTarget) && same(p, excludeTarget)) ||
-            is_teammate(p, player, clones, self) || !A::DOES_ENTITY_EXIST(p)) continue;
+            (!(mates && g_friendlyFire) && is_teammate(p, player, clones, self)) || !A::DOES_ENTITY_EXIST(p)) continue;
         if (hasIsDead && A::IS_ENTITY_DEAD(p)) continue;
         Vec3 tp = A::GET_ENTITY_COORDS(p, true);
         if (!finite(tp)) continue;
@@ -3118,6 +3128,7 @@ bool in_sight(Vec3 eye, Vec3 tp, Ref self, bool hasShapeTest) {
 
 // A teammate (or player 1) stands on the line from the eye to the target point.
 bool mate_on_line(Ref self, Vec3 eye, Vec3 tp, Ref player, const std::vector<CloneSlot>& clones) {
+    if (g_friendlyFire) return false;
     const auto blocks = [&](Ref mate) {
         if (!valid(mate) || same(mate, self) || !A::DOES_ENTITY_EXIST(mate)) return false;
         const Vec3 m = A::GET_ENTITY_COORDS(mate, true);
@@ -3201,7 +3212,7 @@ Vec3 update_free_aim(CloneSlot& c, bool fresh, const CloneInput& in, Vec3 cpos,
         // A player with a view of their own aims with it, as player 1 does: the shot goes to the middle of the
         // view. No lock; only the Assisted mode still turns a near miss into a hit.
         const Vec3 at = through->pos, dir = through->fwd;
-        const float start = std::max(0.0f, view_hud::dot3({eye.x - at.x, eye.y - at.y, eye.z - at.z}, dir)) + 0.6f;
+        const float start = std::max(0.0f, view_hud::dot3({eye.x - at.x, eye.y - at.y, eye.z - at.z}, dir)) + rayStart + 0.1f;
         const Vec3 from{at.x + dir.x * start, at.y + dir.y * start, at.z + dir.z * start};
         const Vec3 beyond{at.x + dir.x * (start + 120.0f), at.y + dir.y * (start + 120.0f), at.z + dir.z * (start + 120.0f)};
         Vec3 hit{};
@@ -3421,11 +3432,11 @@ void bullet_segment(Vec3& from, Vec3& to) {
 }
 
 void emit_bullet_ray(Ref shooter, std::uint32_t weaponHash, Vec3 from, Vec3 to,
-                     bool hasShootIgnore, bool hasShootBullet) {
+                     bool hasShootIgnore, bool hasShootBullet, Ref through = {}) {
     bullet_segment(from, to);
     if (hasShootIgnore) {
         A::SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY(
-            from, to, 35, true, weaponHash, shooter, true, 250.0f, false, shooter, Ref{});
+            from, to, 35, true, weaponHash, shooter, true, 250.0f, false, valid(through) ? through : shooter, Ref{});
     } else if (hasShootBullet) {
         A::SHOOT_SINGLE_BULLET_BETWEEN_COORDS(
             from, to, 35, true, weaponHash, shooter, false, 250.0f, false);
@@ -3467,6 +3478,15 @@ void fire_assisted_bullet(Ref shooter, std::uint32_t weaponHash, Vec3 aimPos,
     }
 }
 
+std::vector<Ref> world_entities(std::uint32_t kind) {
+    const int count = shvi::world_get_all(kind, nullptr, 0);
+    if (count <= 0) return {};
+    std::vector<Ref> out(static_cast<std::size_t>(count) + 16);
+    const int read = shvi::world_get_all(kind, out.data(), static_cast<int>(out.size()));
+    out.resize(static_cast<std::size_t>(std::clamp(read, 0, static_cast<int>(out.size()))));
+    return out;
+}
+
 bool try_clone_ground_pickup(CloneSlot& c, std::size_t cloneNumber, Vec3 cpos, Ref player, Vec3 ppos,
                              std::vector<CloneSlot>& clones, bool shareWithTeam, std::uint64_t now,
                              bool hasPickupObjExist, bool hasIsAttached, bool hasDeleteObj,
@@ -3477,20 +3497,21 @@ bool try_clone_ground_pickup(CloneSlot& c, std::size_t cloneNumber, Vec3 cpos, R
     if (now - c.lastPickupCheckMs < 250) return false;
     c.lastPickupCheckMs = now;
 
-    std::vector<Ref> objects(128);
-    const int n = shvi::world_get_all(SHVI_ENTITY_OBJECT, objects.data(), static_cast<int>(objects.size()));
+    // Every object of the world, not only the first 128: a busy street holds many more, and the item at the
+    // player's feet was rarely among those.
+    std::vector<Ref> objects = world_entities(SHVI_ENTITY_PICKUP);
+    for (const Ref obj : world_entities(SHVI_ENTITY_OBJECT)) objects.push_back(obj);
     Ref bestObj{};
-    float bestDist = 1.85f;
-    for (int i = 0; i < n && i < static_cast<int>(objects.size()); ++i) {
-        const Ref obj = objects[i];
-        if (!valid(obj) || !A::DOES_ENTITY_EXIST(obj) || !A::DOES_PICKUP_OBJECT_EXIST(obj)) continue;
-        if (hasIsAttached && A::IS_ENTITY_ATTACHED(obj)) continue;
+    float bestDist = 2.2f;
+    for (const Ref obj : objects) {
+        if (!valid(obj) || !A::DOES_ENTITY_EXIST(obj)) continue;
         const Vec3 op = A::GET_ENTITY_COORDS(obj, true);
         if (!finite(op)) continue;
         const float dz = std::fabs(op.z - cpos.z);
         if (dz > 1.8f) continue;
         const float dc = std::hypot(op.x - cpos.x, op.y - cpos.y);
         if (dc > bestDist) continue;
+        if (!A::DOES_PICKUP_OBJECT_EXIST(obj) || (hasIsAttached && A::IS_ENTITY_ATTACHED(obj))) continue;
         if (finite(ppos)) {
             const float dp = std::hypot(op.x - ppos.x, op.y - ppos.y);
             if (dp < 1.35f && dp < dc) continue; // Protagonist is already picking this up
@@ -3538,6 +3559,24 @@ bool try_clone_ground_pickup(CloneSlot& c, std::size_t cloneNumber, Vec3 cpos, R
 }
 
 // Where a clone's shot starts: its gun, else its chest.
+// A new magazine asked by the player: the animation, and the rounds the shots are counted from.
+bool reload_clone(CloneSlot& c, std::uint32_t weapon, std::uint64_t now, bool hasReload, bool hasMaxClip, bool realAmmo) {
+    if (!is_firearm_weapon(weapon) || !hasReload || now < c.reloadUntilMs) return false;
+    int cap = hasMaxClip ? A::GET_MAX_AMMO_IN_CLIP(c.actor, weapon) : 30;
+    if (cap <= 0 || cap > 500) cap = 30;
+    int full = cap;
+    if (realAmmo) {
+        const std::uint32_t type = A::GET_PED_AMMO_TYPE_FROM_WEAPON(c.actor, weapon);
+        full = std::clamp(type ? A::GET_PED_AMMO_BY_TYPE(c.actor, type) : 0, 0, cap);
+    }
+    if (full <= 0 || (c.clipWeapon == weapon && c.clipAmmoLeft >= full)) return false;
+    A::MAKE_PED_RELOAD(c.actor);
+    c.clipWeapon = weapon;
+    c.clipAmmoLeft = full;
+    c.reloadUntilMs = now + 1800;
+    return true;
+}
+
 Vec3 clone_muzzle(Ref actor, bool hasWpnEnt) {
     Vec3 from = A::GET_ENTITY_COORDS(actor, true);
     from.z += 0.45f;
@@ -3572,7 +3611,7 @@ void fire_clone_weapon(CloneSlot& c, std::uint32_t weaponHash, Vec3 aimPos, std:
                        bool hasWpnGroup, bool hasMaxClip, bool hasReload, bool hasWpnEnt,
                        bool hasShootIgnore, bool hasShootBullet, bool realAmmo,
                        Ref player, const std::vector<CloneSlot>& clones, bool hasShapeTest,
-                       Ref drivingVehicle = {}) {
+                       Ref drivingVehicle = {}) {  // the vehicle the shooter sits in: shots leave by the window
     if ((!hasShootIgnore && !hasShootBullet) || weaponHash == 0 || now < c.reloadUntilMs) return;
 
     std::uint64_t intervalMs = 250;
@@ -3648,14 +3687,13 @@ void fire_clone_weapon(CloneSlot& c, std::uint32_t weaponHash, Vec3 aimPos, std:
     }
     const Vec3 from = clone_muzzle(c.actor, hasWpnEnt);
     if (valid(drivingVehicle)) {
-        // Keep the normal ray/owner and ammo path. Do not ignore or shoot through the driver's own car.
+        // Their own car does not stop it; a teammate does, unless players may fight each other.
         Vec3 at{};
         Ref hit{};
         bool completed = false;
         const bool hitSomething = finite(from) && finite(aimPos) && hasShapeTest &&
-            probe_line(from, aimPos, c.actor, at, &hit, 7, &completed);
-        if (!completed || (hitSomething &&
-            (same(hit, drivingVehicle) || is_teammate(hit, player, clones, c.actor)))) {
+            probe_line(from, aimPos, drivingVehicle, at, &hit, 7, &completed);
+        if (!completed || (hitSomething && !g_friendlyFire && is_teammate(hit, player, clones, c.actor))) {
             c.shotBlocked = true;
             c.lastShotMs = now;
             return;
@@ -3668,7 +3706,7 @@ void fire_clone_weapon(CloneSlot& c, std::uint32_t weaponHash, Vec3 aimPos, std:
         bullet_segment(a, b);
         Ref what{};
         if (probe_shot(a, b, c.actor, c.shotTarget, at, what) && !same(what, c.shotTarget)) {
-            if (valid(what) && is_teammate(what, player, clones, c.actor)) {
+            if (valid(what) && !g_friendlyFire && is_teammate(what, player, clones, c.actor)) {
                 c.shotBlocked = true;
                 c.lastShotMs = now;  // look again at the next shot
                 return;
@@ -3702,7 +3740,7 @@ void fire_clone_weapon(CloneSlot& c, std::uint32_t weaponHash, Vec3 aimPos, std:
             to.y += r * (static_cast<float>(std::rand() % 200) / 100.0f - 1.0f);
             to.z += r * 0.5f * (static_cast<float>(std::rand() % 200) / 100.0f - 1.0f);
         }
-        emit_bullet_ray(c.actor, weaponHash, from, to, hasShootIgnore, hasShootBullet);
+        emit_bullet_ray(c.actor, weaponHash, from, to, hasShootIgnore, hasShootBullet, drivingVehicle);
         sent = dispatched() || sent;
     }
     c.lastShotMs = now;
@@ -4335,6 +4373,7 @@ void run(void*) {
                       static_cast<unsigned>(hasAmmoStock), static_cast<unsigned>(rules.unlimitedAmmo), ammo_debit_reason());
         api->log(msg);
     }
+    g_friendlyFire = rules.friendlyFire;
     const auto save_rules = [&] {
         const auto path = rules_path();
         if (path.empty() || !coop_input::SavePreferences(path, coop_rules::serialize(rules)))
@@ -4421,6 +4460,7 @@ void run(void*) {
     const auto can_release_actor = [&](const CloneSlot& clone) {
         if (!hasRemovalContext || !SHVI_API_HAS(api, native_call_succeeded) ||
             !api->native_call_succeeded || !hasMissionCheck || !hasMissionOwner) return false;
+        if (clone.borrowed) return true;
         if (clone.usesNpcAppearance) return hasNoLongerNeed;
         if (valid(clone.persChar)) return hasDespawnPers;
         return hasDeletePed;
@@ -4428,12 +4468,33 @@ void run(void*) {
     const auto release_actor = [&](const CloneSlot& clone, bool recreate) {
         removals.push_back({clone, recreate, false, false, now_ms() + 12000});
     };
+    const bool hasFreeze = has("FREEZE_ENTITY_POSITION");
+    const auto give_back = [&](Ref ped, Vec3 home, bool visible, std::uint32_t group, std::uint32_t groupDefault) {
+        if (hasClearTask) A::CLEAR_PED_TASKS(ped, false, false);
+        if (hasKeepTask) A::SET_PED_KEEP_TASK(ped, false);
+        if (hasBlockAI) A::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(ped, false);
+        if (hasAmbientAnims) A::SET_PED_CAN_PLAY_AMBIENT_ANIMS(ped, true);
+        if (hasNoFriendlyDmg && hasGetRelGroup) {
+            if (const auto now = A::GET_PED_RELATIONSHIP_GROUP_HASH(ped)) A::SET_ENTITY_CAN_BE_DAMAGED_BY_RELATIONSHIP_GROUP(ped, true, now);
+        }
+        if (hasSetRelGroup && group) A::SET_PED_RELATIONSHIP_GROUP_HASH(ped, group);
+        if (hasSetRelDef && groupDefault) A::SET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH(ped, groupDefault);
+        if (finite(home)) A::SET_ENTITY_COORDS(ped, home, false, false, false, false, -1.0f);
+        if (hasFreeze && home.z > 1000.0f) A::FREEZE_ENTITY_POSITION(ped, true);  // parked in the sky, as it was
+        if (hasSetVisible) A::SET_ENTITY_VISIBLE(ped, visible);
+    };
     const auto poll_removal = [&](Removal& removal, Ref player, std::uint64_t now) {
         const auto& clone = removal.clone;
         const Ref actor = clone.actor;
         const bool exists = A::DOES_ENTITY_EXIST(actor);
         if (!dispatched()) return false;
         if (!exists) return true;
+        if (clone.borrowed) {
+            // Player 1 may have switched to them meanwhile: then they are where they should be.
+            if (!same(actor, A::PLAYER_PED_ID()))
+                give_back(actor, clone.borrowedHome, clone.borrowedVisible, clone.npcRelationship, clone.npcDefaultRelationship);
+            return true;
+        }
         const bool mission = A::IS_ENTITY_A_MISSION_ENTITY(actor);
         if (!dispatched()) return false;
         if (removal.handbackRequested && !mission) return true;
@@ -4618,6 +4679,7 @@ void run(void*) {
     static constexpr std::uint64_t kJoinPickMs = 30000;
     static constexpr std::uint64_t kJoinModels[] = {0, kModelJason, kModelLucia};
     std::optional<JoinPick> joinPick;
+    std::array<bool, kMaxClones> joinedAs{};  // this slot's pending player chose who to be
     bool prevStart[4]{true, true, true, true};  // Start held while loading must not add a player
     bool coopCamPausedForVeh = false;
     std::uint64_t nextCameraAttemptMs = 0;
@@ -4666,7 +4728,11 @@ void run(void*) {
         std::uint32_t hash;
         std::uint64_t startMs;
         int visibleTicks = 0;
+        bool borrowed = false;
+        bool wasVisible = true;
     };
+    // A player who has just become a copy of the other protagonist: take the real one instead, if the story lets us.
+    std::optional<std::size_t> wantReal;
     std::optional<StorySwap> storySwap;
     std::string appearanceMessage;
     KeyEdge appearanceConfirm{shvi::ui::vk::Return};
@@ -4910,6 +4976,7 @@ void run(void*) {
             const auto slot = free_join_slot(device);
             if (slot >= kMaxClones || !request_create(slot, model)) return;
             slotPreferences[slot] = {device, false};
+            joinedAs[slot] = model != 0;
             dropInCamera = true;
             char line[112];
             std::snprintf(line, sizeof(line), "story_probe: controller %zu joins as player %zu, character %s",
@@ -5005,9 +5072,10 @@ void run(void*) {
             if (it->clone.usesNpcAppearance) retiredActors.push_back(it->clone.actor);
             const auto slot = it->clone.slotId;
             const bool recreate = it->recreate;
+            const std::uint64_t copyOf = it->clone.borrowed ? it->clone.independentModel : 0;
             it = removals.erase(it);
             api->log("story_probe: player removal confirmed");
-            if (recreate) request_create(slot);
+            if (recreate) request_create(slot, copyOf);
         }
 
         const auto request_remove = [&](std::size_t slotId, bool recreate = false) {
@@ -5206,7 +5274,7 @@ void run(void*) {
                         for (auto& c : clones) if (c.isDowned) revive_clone(c, player, false);
                         break;
                     case coop_menu::Operation::ToggleFriendlyFire:
-                        rules.friendlyFire = !rules.friendlyFire;
+                        rules.friendlyFire = g_friendlyFire = !rules.friendlyFire;
                         for (const auto& c : clones) lock_clone_ai(c.actor, player, c.usesNpcAppearance);
                         save_rules();
                         break;
@@ -5593,30 +5661,62 @@ void run(void*) {
             }
         }
 
+        if (wantReal && !storySwap) {
+            const std::size_t slot = *wantReal;
+            wantReal.reset();
+            const auto target = find_active_clone(clones, slot);
+            static const bool hasSecond = has("VI_GET_SECONDARY_PLAYER_PED");
+            const Ref other = hasSecond ? A::VI_GET_SECONDARY_PLAYER_PED() : Ref{};
+            const Vec3 at = target != clones.end() ? A::GET_ENTITY_COORDS(target->actor, true) : Vec3{NAN, NAN, NAN};
+            const Vec3 me = A::GET_ENTITY_COORDS(player, true);
+            const char* no = target == clones.end() || !finite(at) ? "no player"
+                : !valid(other) || !A::DOES_ENTITY_EXIST(other) || same(other, player) ? "no second protagonist"
+                : is_already_tracked(other) ? "already a player"
+                : trainer::ModelOf(other) != target->independentModel ? "another model"
+                : hasIsDead && A::IS_ENTITY_DEAD(other) ? "dead"
+                : hasInVeh && (A::IS_PED_IN_ANY_VEHICLE(other, false, false, true) ||
+                               A::IS_PED_IN_ANY_VEHICLE(target->actor, false, false, true)) ? "in a vehicle" : nullptr;
+            // Near player 1 they are part of the scene (a mission together): leave them to the story.
+            const Vec3 home = no ? Vec3{} : A::GET_ENTITY_COORDS(other, true);
+            if (!no && (!finite(home) || dist_sq(home, me) < 150.0f * 150.0f)) no = "with player 1";
+            char line[160];
+            std::snprintf(line, sizeof(line), "story_probe: real protagonist for player %zu: %s", slot + 2, no ? no : "asked");
+            api->log(line);
+            if (!no) {
+                StorySwap swap{slot, target->actor, Ref{}, other, false, home, protagonist_model_name(target->independentModel), 0, tNow};
+                swap.borrowed = true;
+                swap.wasVisible = !hasIsVisible || A::IS_ENTITY_VISIBLE(other);
+                if (hasFreeze) A::FREEZE_ENTITY_POSITION(other, false);
+                if (hasSetVisible) A::SET_ENTITY_VISIBLE(other, true);
+                A::SET_ENTITY_COORDS(other, Vec3{at.x + 1.2f, at.y, at.z}, false, false, false, false, -1.0f);
+                storySwap = std::move(swap);
+            }
+        }
         if (storySwap) {
             auto& swap = *storySwap;
             const auto target = find_active_clone(clones, swap.slot);
             const bool gone = !valid(swap.ped) || !A::DOES_ENTITY_EXIST(swap.ped);
             const char* refused = target == clones.end() || !same(target->actor, swap.oldActor) ? "cancelled"
-                : gone ? "gone" : hasIsVisible && !A::IS_ENTITY_VISIBLE(swap.ped) ? "hidden by the story" : nullptr;
+                : gone ? "gone" : hasIsVisible && !(swap.borrowed && tNow - swap.startMs < 300) && !A::IS_ENTITY_VISIBLE(swap.ped) ? "hidden by the story" : nullptr;
             char line[160];
             if (refused) {
                 // Only undo what we did: despawn a character we spawned, put a story one back where it stood.
                 if (!gone) {
-                    if (swap.spawnedByUs && hasDespawnPers) A::_FORCE_DESPAWN_PERSCHAR(swap.pc);
+                    if (swap.borrowed) { if (!same(swap.ped, player)) give_back(swap.ped, swap.home, swap.wasVisible, 0, 0); }
+                    else if (swap.spawnedByUs && hasDespawnPers) A::_FORCE_DESPAWN_PERSCHAR(swap.pc);
                     else if (!swap.spawnedByUs) A::SET_ENTITY_COORDS(swap.ped, swap.home, false, false, false, false, -1.0f);
                 }
                 std::snprintf(line, sizeof(line), "story_probe: story character %s refused (%s), player %zu keeps their character",
                               swap.name.c_str(), refused, swap.slot + 2);
                 api->log(line);
                 // For a later independent P2 ped with this look: the character's model and outfit (read only).
-                if (!gone && has("_GET_PERSCHAR_MODEL_NAME") && has("_GET_PERSCHAR_OUTFIT")) {
+                if (!gone && !swap.borrowed && has("_GET_PERSCHAR_MODEL_NAME") && has("_GET_PERSCHAR_OUTFIT")) {
                     std::snprintf(line, sizeof(line), "story_probe: %s model 0x%08X outfit 0x%08X ped model 0x%08X, player model 0x%08X",
                                   swap.name.c_str(), A::_GET_PERSCHAR_MODEL_NAME(swap.hash), A::_GET_PERSCHAR_OUTFIT(swap.hash),
                                   static_cast<unsigned>(A::GET_ENTITY_MODEL(swap.ped)), static_cast<unsigned>(A::GET_ENTITY_MODEL(player)));
                     api->log(line);
                 }
-                set_status((swap.name + " is not playable at this point of the story").c_str());
+                if (!swap.borrowed) set_status((swap.name + " is not playable at this point of the story").c_str());
                 storySwap.reset();
             } else if (++swap.visibleTicks >= 20 && tNow - swap.startMs >= 750) {
                 const Ref ped = swap.ped;
@@ -5632,11 +5732,27 @@ void run(void*) {
                 replacement.lastEquippedWeapon = target->lastEquippedWeapon;
                 replacement.weaponIdx = target->weaponIdx;
                 replacement.storyCheckUntilMs = tNow + 5000;
-                lock_clone_ai(ped, player, true);
+                if (swap.borrowed) {
+                    replacement.borrowed = true;
+                    replacement.borrowedVisible = swap.wasVisible;
+                    replacement.borrowedHome = swap.home;
+                    replacement.independentModel = target->independentModel;
+                    if (hasGetRelGroup) replacement.npcRelationship = A::GET_PED_RELATIONSHIP_GROUP_HASH(ped);
+                    if (has("GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH"))
+                        replacement.npcDefaultRelationship = A::GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH(ped);
+                }
+                lock_clone_ai(ped, player, !swap.borrowed);
                 clear_npc_behavior(ped);
                 if (finite(pos)) A::SET_ENTITY_COORDS(ped, pos, false, false, false, false, -1.0f);
                 if (hasStand) A::TASK_STAND_STILL(ped, -1);
-                arm_clone(replacement, hasGiveWpnCol);
+                // The real one keeps the weapons they own; the starter weapons only for empty pockets.
+                if (swap.borrowed && !collect_ped_weapons(ped, hasHasWeapon, hasGetCurWpn, hasBestWpn, hasHeldWpn).empty()) {
+                    replacement.armed = true;
+                    replacement.lastEquippedWeapon = 0;
+                    replacement.weaponIdx = -1;
+                } else {
+                    arm_clone(replacement, hasGiveWpnCol);
+                }
                 release_actor(*target, false);
                 *target = replacement;
                 std::snprintf(line, sizeof(line), "Clone %zu is now %s", swap.slot + 1, swap.name.c_str());
@@ -5647,12 +5763,12 @@ void run(void*) {
         }
         // A story character that the game hides right after the change: back to the Jason clone.
         for (auto& c : clones) {
-            if (!valid(c.persChar) || c.storyCheckUntilMs == 0) continue;
+            if ((!valid(c.persChar) && !c.borrowed) || c.storyCheckUntilMs == 0) continue;
             if (tNow >= c.storyCheckUntilMs) { c.storyCheckUntilMs = 0; continue; }
             if (!hasIsVisible || A::IS_ENTITY_VISIBLE(c.actor)) continue;
             const std::size_t slot = c.slotId;
             char line[160];
-            std::snprintf(line, sizeof(line), "story_probe: story character %s hidden after the change, player %zu back to Jason",
+            std::snprintf(line, sizeof(line), "story_probe: story character %s hidden after the change, player %zu goes back to a copy",
                           c.characterName.c_str(), slot + 2);
             api->log(line);
             set_status((c.characterName + " is not playable at this point of the story").c_str());
@@ -5928,6 +6044,7 @@ void run(void*) {
                         arm_clone(replacement, hasGiveWpnCol);
                         release_actor(*target, false);
                         *target = std::move(replacement);
+                        wantReal = it->slotId;
                         update_hud_ready(clones, coopCam.renderConfirmed, winmmPads);
                         set_status("Character changed");
                     }
@@ -5937,6 +6054,8 @@ void run(void*) {
                     slot.slotId = it->slotId;
                     slot.characterName = protagonist_model_name(trainer::ModelOf(confirmed));
                     if (it->model && trainer::ModelOf(confirmed) == it->model) slot.independentModel = it->model;
+                    if (slot.independentModel && joinedAs[slot.slotId]) wantReal = slot.slotId;
+                    joinedAs[slot.slotId] = false;
                     const auto& preferences = slotPreferences[slot.slotId];
                     if (!legacyDemo) {
                         if (preferences.autoAssignDevice) {
@@ -6363,7 +6482,8 @@ void run(void*) {
         if (p1AimEngaged) p1AimHoldUntilMs = tNow + 350;
         const bool p1NativeAim = valid(player) && tNow < p1AimHoldUntilMs;
         if (p1NativeAim) nextCameraAttemptMs = 0;
-        secondView.tell_aiming(p1NativeAim);
+        secondView.tell_interface(p1NativeAim, !menuBlocksGameplay && hasControlPressed &&
+            A::IS_CONTROL_PRESSED(0, joaat("INPUT_SELECT_WEAPON")));
 #ifdef TWINPORT_TEST_HOOKS
         {   static bool lastP1NativeAim = false;
             if (p1NativeAim != lastP1NativeAim) {
@@ -6938,7 +7058,8 @@ void run(void*) {
             bool inVeh = cloneInVehList[i];
 
             // Retry equipping the best weapon as the async GTA VI loadout finishes streaming into the clone's hands
-            if (tNow < c.pendingEquipUntilMs) {
+            if (tNow < c.pendingEquipUntilMs && tNow - c.lastEquipTryMs >= 500) {  // not every tick: the hands restart each time
+                c.lastEquipTryMs = tNow;
                 const std::uint32_t bestNow = hasBestWpn ? A::GET_BEST_PED_WEAPON(c.actor, false, true) : 0;
                 const std::uint32_t curW = clone_current_weapon(c.actor, hasGetCurWpn, hasHeldWpn);
                 if (is_firearm_weapon(bestNow)) {
@@ -7041,10 +7162,15 @@ void run(void*) {
             // TwinPort second view: the first clone moves and aims relative to its
             // player's own camera. These shadow the shared basis for this clone only.
             float ownFx = camFx, ownFy = camFy, ownRx = camRx, ownRy = camRy;
+            const bool ownView = secondView.on() && i == 0 && secondView.running && secondView.shown.ok;
+            const auto open_window = [&](Ref vehicle, int seat) {
+                if (hasRemoveVehicleWindow && valid(vehicle) && seat >= kDriverSeat && seat <= 2)
+                    A::REMOVE_VEHICLE_WINDOW(vehicle, seat + 1);
+            };
             NativeAimFlags ownAim = aimFlags;
             if (secondView.on() && i == 0) {
-                secondView.take_input(in.aimRight, in.aimUp, !inVeh && in.aim,
-                                      inVeh && (valid(combatVehicle) ? driverCombat.aim : in.aim), in.lookBehindHeld);
+                secondView.take_input(in.aimRight, in.aimUp, valid(combatVehicle) ? driverCombat.aim : in.aim,
+                                      in.lookBehindHeld);
                 secondView.basis(ownFx, ownFy, ownRx, ownRy);
                 ownAim.forward = false;  // a fresh aim starts where this player's camera looks, not along the body
             }
@@ -7110,8 +7236,9 @@ void run(void*) {
                     if (try_clone_ground_pickup(c, c.slotId + 1, cpos, player, ppos, clones, sharePickupsEnabled, tNow,
                                                 hasPickupObjExist, hasIsAttached, hasDeleteObj, hasSetMission,
                                                 hasSetVisible, hasSetHealth, hasGiveWpnCol, hasSetAmmoByType,
-                                                hasRecAmmo, hasRefill, realAmmo, scheduleSync) && scheduleSync) {
-                        pendingTeamWeaponSyncAtMs = tNow + 450;
+                                                hasRecAmmo, hasRefill, realAmmo, scheduleSync)) {
+                        in.interactPressed = false;
+                        if (scheduleSync) pendingTeamWeaponSyncAtMs = tNow + 450;
                     }
                 }
             }
@@ -7402,7 +7529,9 @@ void run(void*) {
                                     const bool freshAim = !c.wasAiming;
                                     c.wasAiming = true;
                                     update_free_aim(c, freshAim, in, cpos, camFx, camFy, camRx, camRy, dt, tNow,
-                                                    rules.aimMode, player, clones, veh, 1.2f, aimFlags);
+                                                    rules.aimMode, player, clones, veh, 1.2f, aimFlags,
+                                                    ownView ? &secondView.shown : nullptr);
+                                    if (freshAim) open_window(veh, kDriverSeat);
                                     if (driverCombat.fire && !driverCombat.cycle && !c.shotBlocked) {
                                         fire_clone_weapon(c, w, c.aimHit, tNow, hasWpnGroup, hasMaxClip, hasReload,
                                                           hasWpnEnt, hasShootIgnore, hasShootBullet, realAmmo,
@@ -7420,6 +7549,9 @@ void run(void*) {
                     } else {
                         c.lastDrivenVehicle = {};
                         // Passenger drive-by: cycle weapon, aim and shoot from the window
+                        if (in.reloadPressed || in.interactPressed) {
+                            reload_clone(c, clone_effective_weapon(c, hasGetCurWpn, hasHeldWpn), tNow, hasMakeReload, hasMaxClip, realAmmo);
+                        }
                         if (in.weaponCyclePressed) {
                             cycle_clone_weapon(c, c.slotId + 1, hasGiveWpnCol, hasHasWeapon, hasSetWeapon, hasGetCurWpn,
                                                hasBestWpn, hasHeldWpn);
@@ -7436,8 +7568,11 @@ void run(void*) {
                             if (is_firearm_weapon(w)) {
                                 const Vec3 aimPos = update_free_aim(c, freshAim, in, cpos, camFx, camFy, camRx, camRy, dt,
                                                                     tNow, rules.aimMode, player, clones,
-                                                                    valid(veh) ? veh : c.actor, 1.2f, aimFlags);
-                                const bool aimMoved = (std::fabs(aimPos.x - c.lastAimTarget.x) + std::fabs(aimPos.y - c.lastAimTarget.y) + std::fabs(aimPos.z - c.lastAimTarget.z)) > 1.0f;
+                                                                    valid(veh) ? veh : c.actor, 1.2f, aimFlags,
+                                                                    ownView ? &secondView.shown : nullptr);
+                                if (freshAim && valid(veh)) open_window(veh, passenger_aim_seat(veh, c.actor, 4));
+                                const bool aimMoved = tNow - c.lastAimTaskMs >= 220 &&
+                                    (std::fabs(aimPos.x - c.lastAimTarget.x) + std::fabs(aimPos.y - c.lastAimTarget.y) + std::fabs(aimPos.z - c.lastAimTarget.z)) > 1.0f;
                                 if (hasVehAimCoord && (freshAim || aimMoved || (tNow - c.lastAimTaskMs >= 1200))) {
                                     A::TASK_VEHICLE_AIM_AT_COORD(c.actor, aimPos);
                                     c.lastAimTaskMs = tNow;
@@ -7456,7 +7591,7 @@ void run(void*) {
                                 }
                                 if (in.fire && !c.shotBlocked) {
                                     fire_clone_weapon(c, w, c.aimHit, tNow, hasWpnGroup, hasMaxClip, hasReload, hasWpnEnt, hasShootIgnore, hasShootBullet, realAmmo,
-                                      player, clones, aimFlags.shapeTest);
+                                      player, clones, aimFlags.shapeTest, veh);
                                 }
                             }
                         } else if (c.wasAiming) {
@@ -7478,9 +7613,9 @@ void run(void*) {
                 cycle_clone_weapon(c, c.slotId + 1, hasGiveWpnCol, hasHasWeapon, hasSetWeapon, hasGetCurWpn,
                                    hasBestWpn, hasHeldWpn);
             }
-            if (in.reloadPressed && hasMakeReload &&
-                is_firearm_weapon(clone_effective_weapon(c, hasGetCurWpn, hasHeldWpn))) {
-                A::MAKE_PED_RELOAD(c.actor);
+            // B/Circle picks up; with nothing to pick up it reloads, as RB/R1 does.
+            if (in.reloadPressed || in.interactPressed) {
+                reload_clone(c, clone_effective_weapon(c, hasGetCurWpn, hasHeldWpn), tNow, hasMakeReload, hasMaxClip, realAmmo);
             }
 
             // --- Aiming, strafing and firing on foot (always-on clone auto-aim) ---
@@ -7491,7 +7626,6 @@ void run(void*) {
                 c.wasMoving = false;
                 if (hasMoveRate) A::SET_PED_MOVE_RATE_OVERRIDE(c.actor, 1.0f);
 
-                const bool ownView = secondView.on() && i == 0 && secondView.running && secondView.shown.ok;
                 const Vec3 aimPos = update_free_aim(c, freshAim, in, cpos, camFx, camFy, camRx, camRy, dt, tNow,
                                                     rules.aimMode, player, clones, c.actor, 0.5f, aimFlags,
                                                     ownView ? &secondView.shown : nullptr);
@@ -7550,7 +7684,7 @@ void run(void*) {
                     if (in.fire && hasCombatPed && (freshAim || (tNow - c.lastAimTaskMs >= 2000))) {
                         float adx = 0.0f, ady = 0.0f, adz = 0.0f;
                         coop_aim::direction(c.aim, adx, ady, adz);
-                        const Ref foe = find_combat_target(c.actor, cpos, adx, ady, 3.0f, player, clones, hasIsDead);
+                        const Ref foe = find_combat_target(c.actor, cpos, adx, ady, 3.0f, player, clones, hasIsDead, {}, true, true);
                         if (valid(foe)) {
                             A::TASK_COMBAT_PED(c.actor, foe, 0, 0, 0, 0);
                             c.lastAimTaskMs = tNow;
@@ -7583,9 +7717,14 @@ void run(void*) {
                         aimSpeed = 0.0f;
                     }
                     const bool goMoved = (std::fabs(go.x - c.lastAimGo.x) + std::fabs(go.y - c.lastAimGo.y)) > (walking ? 1.0f : 6.0f);
-                    const bool aimMoved = (std::fabs(aimPos.x - c.lastAimTarget.x) + std::fabs(aimPos.y - c.lastAimTarget.y) + std::fabs(aimPos.z - c.lastAimTarget.z)) > 1.0f;
-                    if (freshAim || walking != c.lastAimWalking || goMoved || aimMoved || (tNow - c.lastAimTaskMs >= 3500)) {
-                        A::TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD(c.actor, go, aimPos, aimSpeed, 0.5f, 0, 0, 0, Ref{});
+                    const float aimShift = std::fabs(aimPos.x - c.lastAimTarget.x) + std::fabs(aimPos.y - c.lastAimTarget.y) + std::fabs(aimPos.z - c.lastAimTarget.z);
+                    // Each new task raises the arms again from the start. Given at every small turn of the view, that
+                    // made the hands jump: so fewer of them, and those that follow the first keep the arms up.
+                    const auto age = tNow - c.lastAimTaskMs;
+                    const bool aimMoved = aimShift > 0.6f && (age >= 220 || aimShift > 6.0f);
+                    const bool reloading = tNow < c.reloadUntilMs;  // a new task would cut the reload short
+                    if (freshAim || (!reloading && (walking != c.lastAimWalking || (goMoved && age >= 220) || aimMoved || age >= 3500))) {
+                        A::TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD(c.actor, go, aimPos, aimSpeed, 0.5f, 0, freshAim ? 0 : 1, 0, Ref{});
                         c.lastAimTaskMs = tNow;
                         c.lastAimGo = go;
                         c.lastAimTarget = aimPos;
@@ -8020,7 +8159,7 @@ void run(void*) {
                     // The cross sits where the player aims; their target, if any, wears their colour.
                     if (c.wasAiming && c.slotId < 3) {
                         const bool held = valid(c.shotTarget) && A::DOES_ENTITY_EXIST(c.shotTarget);
-                        const bool centred = multiView && vi == 1 && !(ci < cloneInVehList.size() && cloneInVehList[ci]);
+                        const bool centred = multiView && vi == 1;
                         if (centred) coop_menu::Menu::AppendReticle(reticles, 0.5f * W, 0.5f * H, {255, 255, 255, 230}, "");
                         else if (!held) append_aim_reticle(c.aimLine, kCloneColors[c.slotId], kCloneTags[c.slotId], false);
                         const Vec3 tp = held ? target_aim_point(c.shotTarget, hasHumanPed) : Vec3{};

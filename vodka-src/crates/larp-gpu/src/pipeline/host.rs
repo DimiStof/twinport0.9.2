@@ -2313,7 +2313,7 @@ impl HostPipeline {
                 root,
                 pso_unk,
                 root_unk,
-                partial: bound.last().is_some_and(|s| crate::coopview::partial_program(&s.shader.hash)),
+                partial,
                 stages: bound,
                 name: format!("{shaders:?}").into(),
                 slots: 0,

@@ -168,6 +168,10 @@ public:
             .Hint(view.hasClones ? tr("menu.reunite.hint", "Bring every player next to Player 1")
                                  : tr("menu.reunite.needs_player", "Add a second player first (START on a controller)")), Icon::Regroup);
 
+        AddRoot(Button(root, tr("menu.fight", "Players can fight each other"), {Operation::ToggleFriendlyFire})
+            .Tag(onOff(view.friendlyFire), view.friendlyFire ? kTagDowned : kTagMuted)
+            .Hint(tr("menu.rules.friendly_fire_hint", "On: players can hurt each other")), Icon::Rules);
+
         // 3. Camera and display.
         auto& camera = menu_->AddPage(tr("menu.display", "Camera & display"));
         const std::string split = view.splitLayout == 2 ? tr("split.side", "Left/right (experimental)")

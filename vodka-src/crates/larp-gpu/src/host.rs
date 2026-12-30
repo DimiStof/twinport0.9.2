@@ -18147,6 +18147,9 @@ impl Host {
                     }
                 }
             }
+            if let Some(write) = lux_sent {
+                crate::exposure_lux::HISTORY.lock().unwrap_or_else(|e| e.into_inner()).submitted(write);
+            }
             let (mark, marks) = submission_marks(&marks, fence, split_prelude);
             if let Some(ref mut prelude) = prelude_sends {
                 prelude.finish(mark);

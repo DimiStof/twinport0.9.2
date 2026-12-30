@@ -1152,6 +1152,7 @@ struct Context {
     /// TwinPort: the second player's view's own upscale history, and each
     /// view's dispatches (`crate::coopview::rendering`).
     second_feature: Mutex<FeatureSlot>,
+    second_rr_feature: Mutex<FeatureSlot>,
     view_dispatches: [AtomicU64; 2],
     output: Arc<Output>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
@@ -1318,6 +1319,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         feature: Mutex::default(),
         rr_feature: Mutex::default(),
         second_feature: Mutex::default(),
+        second_rr_feature: Mutex::default(),
         view_dispatches: [AtomicU64::new(0), AtomicU64::new(0)],
         dispatches: AtomicU64::new(0),
         output: Arc::default(),
@@ -2737,6 +2739,8 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
     let mut ran = false;
     let (title_color, title_depth, title_vectors) = (color, depth, vectors);
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed) + 1;
+    // TwinPort: counted per view, so a history goes on over the other view's frames.
+    let view_dispatch = ctx.view_dispatches[usize::from(second)].fetch_add(1, Relaxed) + 1;
     let rr_frame = crate::rr::begin_upscale();
     if reset {
         crate::rr::gbuffer::camera_cut(crate::queue::presented() + 1, rr_frame);
@@ -2848,7 +2852,12 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
         });
         if let Some(mut guides) = guides {
             let rr = request.for_rr(guides.packed);
-            let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, rr);
+            let (feature, made) = {
+                // TwinPort: one denoising history per view. A shared one took the other player's
+                // reflections and light for this view's last picture.
+                let slot = if second { &ctx.second_rr_feature } else { &ctx.rr_feature };
+                ensure_feature(ngx, ctx, slot, raw, rr)
+            };
             if let Some(feature) = feature {
                 crate::cardzones::own(list, "layer: DLSS Ray Reconstruction");
                 let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
@@ -2868,15 +2877,15 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
                 }
                 // (What is not sent yet first: once it was, the history says so.)
                 let mixed = write.as_ref().is_some_and(|write| write.mixed(epoch));
-                let rr_reset = reset || crate::rr::switching(true) || mixed || history_reset(&feature.history, epoch);
+                let rr_reset = reset || crate::coopview::history_reset() || crate::rr::switching(true) || mixed || history_reset(&feature.history, epoch);
                 if guides.specular_mv.is_none() && guides.converted
                     && ctx.flags & (FFX_DISPLAY_RESOLUTION_MV | FFX_MV_JITTERED) == 0
                     && depth_inverted && crate::rr::motion::enabled()
                     && let (Some(depth), Some(vectors)) = (depth_res.as_ref(), vector_res)
                 {
                     let inputs = crate::rr::motion::Inputs {
-                        dispatch,
-                        reset: rr_reset || feature.last_evaluated.load(Relaxed).checked_add(1) != Some(dispatch),
+                        dispatch: view_dispatch,
+                        reset: rr_reset || feature.last_evaluated.load(Relaxed).checked_add(1) != Some(view_dispatch),
                         render,
                         projection: vtc,
                         scale: mv_scale(scale),
@@ -2921,7 +2930,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
                 let rr_reactive = bias_mask::for_dispatch(true, title, generated);
                 let result = {
                     let _held = lock();
-                    evaluate_with_history(&feature.last_evaluated, dispatch, rr_reset, |reset| {
+                    evaluate_with_history(&feature.last_evaluated, view_dispatch, rr_reset, |reset| {
                         set_eval_common(&map, color, dlss_out, depth, vectors, None, jitter, scale, render, frame_ms, pre_exposure, reset);
                         map.set_resource(c"DLSS.Input.DiffuseAlbedo", guides.albedo.as_raw());
                         map.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular.as_raw());
@@ -3061,12 +3070,14 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
         }
 
         if evaluated_reset.is_none() {
-            if !crate::rr::ready() && release_idle(&ctx.rr_feature, |_| true) {
-                crate::rr::release_guides();
+            if !crate::rr::ready() {
+                release_idle(&ctx.second_rr_feature, |_| true);
+                if release_idle(&ctx.rr_feature, |_| true) {
+                    crate::rr::release_guides();
+                }
             }
-            // TwinPort: one history per view (shortcut: Ray Reconstruction keeps one for both, add a slot if it is used in split screen).
+            // TwinPort: one history per view.
             let slot = if second { &ctx.second_feature } else { &ctx.feature };
-            let view_dispatch = ctx.view_dispatches[usize::from(second)].fetch_add(1, Relaxed) + 1;
             // TwinPort Labs: the visible band alone, at its place in the same pictures.
             let part = crate::coopview::upscale_band(render, upscale);
             let (sr_render, request) = match part {

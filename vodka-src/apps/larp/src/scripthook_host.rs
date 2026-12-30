@@ -172,10 +172,11 @@ pub extern "C" fn vodka_coop_split_layout(layout: u32, keep_history: u32) {
     larp_hle::coopview::set_layout(u8::try_from(layout).unwrap_or(u8::MAX), keep_history & 1 != 0, keep_history & 2 != 0);
 }
 
-/// The first player starts (1) or stops (0) aiming: the split puts the game's crosshair in the middle of their half.
+/// How the split shows the title's interface, at each change: bit 0 the first player aims, bit 1
+/// a smaller minimap in both halves, bit 2 the first player's weapon wheel is open.
 #[unsafe(no_mangle)]
-pub extern "C" fn vodka_coop_aiming(aiming: u32) {
-    larp_hle::coopview::set_aiming(aiming != 0);
+pub extern "C" fn vodka_coop_interface(bits: u32) {
+    larp_hle::coopview::set_interface(bits as u8);
 }
 
 /// Co-op asked for this run: `VICTORY_SCRIPTHOOK`, else the runner's own name.
