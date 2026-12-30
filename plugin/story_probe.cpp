@@ -415,6 +415,17 @@ struct CloneSlot {
     std::uint64_t noticeUntilMs = 0;
     int leavePercent = 0;             // START held to leave
     std::uint64_t lastCalmMs = 0;
+    // The body answers to the player alone (guard_body): where it was, and what the game's scripts did to it.
+    Vec3 guardAt{NAN, NAN, NAN};
+    std::uint64_t guardMs = 0, guardFreeUntilMs = 0, guardWalkMs = 0, guardSinceMs = 0, lastInputMs = 0;
+    Vec3 guardWalkAt{NAN, NAN, NAN};
+    int guardFixes = 0;
+    std::uint64_t meleeUntilMs = 0;      // a blow is being given
+    std::uint32_t meleeBack = 0;         // the weapon to take again after it
+    std::uint32_t holstered = 0;         // put away by a short press
+    std::uint64_t scenarioUntilMs = 0;   // just sat down, leaned...
+    bool jacking = false;                // getting in by pulling the driver out
+    std::uint64_t climbCheckMs = 0;      // a jump that did not leave the ground is tried as a climb
     std::uint64_t lastShotMs = 0;
     std::uint64_t lastAimTaskMs = 0;
     std::uint64_t lastAimSwitchMs = 0;
@@ -1265,10 +1276,19 @@ struct SecondView {
     // How the runner shows the game's interface in the split, all of it in the first player's half: 1 they aim
     // (crosshair in the middle of the half), 4 their weapon wheel is open, 8 a menu of the game covers the
     // screen. Told at every tick: scripts stand still in a pause, and the runner takes the silence for one.
-    using Interface = void (*)(unsigned);
+    // The answer: 2 the wheel is open, 1 it is not, 0 unknown.
+    using Interface = unsigned (*)(unsigned);
     Interface setInterface = nullptr;
-    void tell_interface(bool aiming, bool wheel, bool paused) {
-        if (setInterface) setInterface((aiming ? 1u : 0u) | (wheel ? 4u : 0u) | (paused ? 8u : 0u));
+    unsigned tell_interface(bool aiming, bool wheel, bool paused) {
+        return setInterface ? setInterface((aiming ? 1u : 0u) | (wheel ? 4u : 0u) | (paused ? 8u : 0u)) : 0u;
+    }
+    // Where the sound is heard from: 0 as the game does, 1 player 1, 2 player 2; both cameras' positions.
+    using Listener = void (*)(unsigned, const float*);
+    Listener setListener = nullptr;
+    void hear_from(unsigned mode, Vec3 first, Vec3 second) {
+        if (!setListener) return;
+        const float at[6]{first.x, first.y, first.z, second.x, second.y, second.z};
+        setListener(mode, at);
     }
     unsigned layout = 1;  // 0 viewer, 1 top and bottom, 2 side by side
     bool wholeViews = false;
@@ -1369,6 +1389,7 @@ struct SecondView {
                 GetProcAddress(GetModuleHandleA(nullptr), "vodka_coop_split_layout"));
             if (setLayout) setLayout(runner_layout(), runner_flags(keepHistory));
             setInterface = reinterpret_cast<Interface>(GetProcAddress(GetModuleHandleA(nullptr), "vodka_coop_interface"));
+            setListener = reinterpret_cast<Listener>(GetProcAddress(GetModuleHandleA(nullptr), "vodka_coop_listener"));
             if (!setInterface) shvi::api()->log("story_probe: this vodka-coop.exe cannot arrange the interface in the split");
             char line[256];
             std::snprintf(line, sizeof(line),
@@ -2638,7 +2659,14 @@ WheelChoice update_weapon_wheel(CloneSlot& c, CloneInput& in, InputDevice device
     return choice;
 }
 
-std::vector<coop_wheel::Slot> wheel_slots(const WeaponWheel& wheel, const coop_inventory::Bag& bag, bool unlimited) {
+std::string upper_ascii(std::string text) {
+    for (char& ch : text)
+        if (ch >= 'a' && ch <= 'z') ch -= 32;
+    return text;
+}
+
+// `clip`: the rounds in the magazine of the weapon in hand, -1 unknown.
+std::vector<coop_wheel::Slot> wheel_slots(const WeaponWheel& wheel, const coop_inventory::Bag& bag, bool unlimited, int clip = -1) {
     std::vector<coop_wheel::Slot> slots(coop_wheel::kSlots);
     for (std::size_t i = 0; i < slots.size(); ++i) {
         const auto& list = wheel.weapons[i];
@@ -2646,23 +2674,29 @@ std::vector<coop_wheel::Slot> wheel_slots(const WeaponWheel& wheel, const coop_i
         slot.filled = !list.empty();
         slot.count = static_cast<int>(list.size());
         slot.index = wheel.shown[i];
-        if (list.empty()) {
-            slot.name = tr("wheel.empty", "Empty");
-            continue;
-        }
+        if (list.empty()) continue;
         const std::uint32_t weapon = list[static_cast<std::size_t>(wheel.shown[i])];
         if (weapon == kFirstAidItem) {
             slot.name = tr("wheel.first_aid", "First aid kit");
-            slot.ammo = "x" + std::to_string(bag.firstAid);
+            slot.clip = std::to_string(bag.firstAid);
         } else if (weapon == joaat("WEAPON_UNARMED")) {
             slot.name = tr("weapon.unarmed", "Unarmed");
+            slot.fist = true;
+            slot.inHand = !bag.held;
         } else {
             slot.name = weapon_display_name(weapon);
+            slot.inHand = weapon == bag.held;
             const auto* known = coop_inventory::find(weapon);
-            for (const auto& e : bag.weapons)
-                if (e.weapon == weapon && known && known->kind != coop_inventory::Kind::Melee)
-                    slot.ammo = unlimited ? tr("menu.rules.ammo_unlimited", "Unlimited") : std::to_string(e.ammo);
+            for (const auto& e : bag.weapons) {
+                if (e.weapon != weapon || !known || known->kind == coop_inventory::Kind::Melee) continue;
+                if (unlimited) slot.clip = tr("menu.rules.ammo_unlimited", "Unlimited");
+                else if (slot.inHand && clip >= 0) {
+                    slot.clip = std::to_string(std::min(clip, e.ammo));
+                    slot.reserve = std::to_string(std::max(0, e.ammo - clip));
+                } else slot.clip = std::to_string(e.ammo);
+            }
         }
+        slot.name = upper_ascii(slot.name);
     }
     return slots;
 }
@@ -3626,12 +3660,24 @@ bool try_clone_ground_pickup(CloneSlot& c, std::size_t cloneNumber, Vec3 cpos, R
 }
 
 // Natives of the magazine and of the reload task, looked up once in run().
-bool g_clipNative = false, g_reloadTask = false, g_reloadRead = false;
+bool g_emptyMagazine = false, g_reloadTask = false, g_reloadRead = false;
 
 // Player 2's shots are lines drawn by us, so the game sees their gun always loaded and refuses to reload it:
-// its magazine is emptied first. With the arms already busy MAKE_PED_RELOAD can do nothing, tick_reload sees it.
+// its magazine is emptied first, by taking the whole stock away for a moment. Never with SET_AMMO_IN_CLIP: in build
+// 1794606036 its second value is an address, not a weapon's hash, and the game faults and stops (VODKA 0.9.2,
+// 31 December 2026). With the arms already busy MAKE_PED_RELOAD can do nothing, tick_reload sees it.
+std::uint32_t ammo_debit_reason();
+void empty_magazine(Ref ped, std::uint32_t weapon) {
+    if (!g_emptyMagazine) return;
+    const std::uint32_t type = A::GET_PED_AMMO_TYPE_FROM_WEAPON(ped, weapon);
+    const int stock = type ? A::GET_PED_AMMO_BY_TYPE(ped, type) : 0;
+    if (stock <= 0 || stock > 100000) return;
+    A::SET_PED_AMMO_BY_TYPE(ped, type, 0, ammo_debit_reason());
+    A::SET_PED_AMMO_BY_TYPE(ped, type, stock, 0);
+}
+
 void start_reload(CloneSlot& c, std::uint32_t weapon, int full, std::uint64_t now, bool hasReload) {
-    if (g_clipNative) A::SET_AMMO_IN_CLIP(c.actor, weapon, 0);
+    empty_magazine(c.actor, weapon);
     if (hasReload) A::MAKE_PED_RELOAD(c.actor);
     c.clipWeapon = weapon;
     c.clipAmmoLeft = full;
@@ -3675,7 +3721,6 @@ bool tick_reload(CloneSlot& c, std::uint64_t now, bool inVehicle) {
     // Its own task never began, or it has ended.
     const bool over = now >= c.reloadUntilMs || (own && ((c.reloadStage == 3 && !running) || (c.reloadStage == 2 && age >= 900)));
     if (!over) return own;
-    if (g_clipNative) A::SET_AMMO_IN_CLIP(c.actor, c.clipWeapon, std::max(1, c.clipAmmoLeft));
     c.reloadStartMs = 0;
     c.reloadStage = 0;
     c.reloadUntilMs = now;
@@ -4567,11 +4612,13 @@ void run(void*) {
 
     std::vector<CloneSlot> clones;
     // --- The players' bags (coop_inventory.h), kept in coop-inventory.ini
-    g_clipNative = has("SET_AMMO_IN_CLIP");
     g_reloadTask = has("TASK_RELOAD_WEAPON");
     g_reloadRead = has("IS_PED_RELOADING");
     const bool hasGameTimer = has("GET_GAME_TIMER");
+    g_emptyMagazine = hasAmmoStock;
     int lastGameClock = 0;
+    std::vector<Ref> realTraffic;
+    std::uint64_t nextTrafficMs = 0;
     std::uint64_t gameClockMs = 0, p1WheelSinceMs = 0, p1WheelUntilMs = 0;
     std::array<coop_inventory::Bag, kMaxClones> bags;
     std::array<std::uint64_t, kMaxClones> bagSyncMs{}, bagSaveMs{}, bagFreshUntilMs{};
@@ -4627,8 +4674,8 @@ void run(void*) {
         const auto* known = coop_inventory::find(weapon);
         // A loadout takes the place of all a character carries. Never on the game's own protagonist: their
         // weapons are part of the player's saved game.
-        if (c.borrowed || !known || !known->loadout || !hasGiveWpnCol) {
-            notify(c, trf("bag.not_this_character", "{0}: not while playing the real character", {weapon_display_name(weapon)}));
+        if ((c.borrowed && !rules.realGuns) || !known || !known->loadout || !hasGiveWpnCol) {
+            notify(c, trf("bag.not_this_character", "{0}: turn on Found guns for Jason and Lucia (F8, Co-op rules)", {weapon_display_name(weapon)}));
             return;
         }
         A::_GIVE_WEAPON_COLLECTION_TO_PED(c.actor, known->loadout, 0x066532DDu);
@@ -4641,21 +4688,6 @@ void run(void*) {
         bag.held = weapon;
         bag.dirty = true;
         notify(c, trf("bag.drawing", "{0}...", {weapon_display_name(weapon)}));
-    };
-    // A short press of the weapon button: the next weapon of the bag that can be had, the bare hands last.
-    const auto next_in_bag = [&](CloneSlot& c) {
-        auto& bag = bags[c.slotId];
-        std::vector<std::uint32_t> list;
-        for (const auto& e : bag.weapons) {
-            const auto* known = coop_inventory::find(e.weapon);
-            if (e.carried || (!c.borrowed && known && known->loadout)) list.push_back(e.weapon);
-        }
-        if (list.empty()) return false;
-        list.push_back(0);
-        const std::uint32_t cur = clone_current_weapon(c.actor, hasGetCurWpn, hasHeldWpn);
-        const auto at = std::find(list.begin(), list.end(), c.pendingEquipUntilMs > now_ms() ? c.pendingEquipWeapon : cur);
-        equip_from_bag(c, at == list.end() || at + 1 == list.end() ? list.front() : *(at + 1));
-        return true;
     };
     // Twice a second: what the character really holds into the bag, and the bag's ammunition into a weapon that
     // has just come into their hands.
@@ -4700,7 +4732,7 @@ void run(void*) {
                 bag.entry(w.hash)->carried = true;
             } else if (!e->carried) {
                 e->carried = true;
-                if (c.borrowed) e->ammo = stock;  // the game keeps its own count for its own protagonist
+                if (c.borrowed && !rules.realGuns) e->ammo = stock;  // the game keeps its own count for its own protagonist
                 else if (type && realAmmo) set_stock(c, w.hash, e->ammo);
             } else if (type && realAmmo && e->ammo != stock) {
                 e->ammo = std::min(stock, coop_inventory::kMaxAmmo);
@@ -4718,7 +4750,7 @@ void run(void*) {
     const auto stash_weapon = [&](CloneSlot& c, std::uint32_t found, bool realAmmo) {
         const auto* known = coop_inventory::find(found);
         if (!known) return false;
-        if (!ped_has(c, found) && !c.borrowed) known = coop_inventory::bringable(found);
+        if (!ped_has(c, found) && (!c.borrowed || rules.realGuns)) known = coop_inventory::bringable(found);
         if (!known) return false;
         using coop_inventory::Kind;
         const int rounds = known->kind == Kind::Melee ? 0 : known->kind == Kind::Sniper ? 10 :
@@ -4804,6 +4836,148 @@ void run(void*) {
         return false;
     };
 
+    // What player 1 has just let go of: a weapon gone from what they carry, and where they stood. The game's list
+    // of objects is far too long to be searched (5500 in a city), so the item itself is not looked for.
+    struct Dropped { std::uint32_t weapon; Vec3 at; std::uint64_t ms; };
+    std::vector<Dropped> dropped;
+    std::vector<std::uint32_t> p1Weapons;
+    Ref p1WeaponsOf{};
+    std::uint64_t p1WeaponsMs = 0;
+    const auto watch_drops = [&](Ref p1, bool calm) {
+        const auto now = now_ms();
+        if (now - p1WeaponsMs < 400 || !valid(p1) || !hasHasWeapon) return;
+        p1WeaponsMs = now;
+        std::vector<std::uint32_t> has_;
+        for (const auto& w : coop_inventory::kWeapons)
+            if (A::HAS_PED_GOT_WEAPON(p1, w.hash, 0, false)) has_.push_back(w.hash);
+        const auto in = [](const std::vector<std::uint32_t>& list, std::uint32_t w) { return std::find(list.begin(), list.end(), w) != list.end(); };
+        dropped.erase(std::remove_if(dropped.begin(), dropped.end(), [&](const Dropped& d) {
+            return now - d.ms > 180000 || (in(has_, d.weapon) && !in(p1Weapons, d.weapon));  // taken back
+        }), dropped.end());
+        if (calm && same(p1, p1WeaponsOf)) {
+            std::vector<std::uint32_t> gone;
+            for (const auto w : p1Weapons)
+                if (!in(has_, w)) gone.push_back(w);
+            const Vec3 at = A::GET_ENTITY_COORDS(p1, true);
+            // All at once is the story taking them away, not a drop.
+            if (gone.size() <= 2 && finite(at))
+                for (const auto w : gone) dropped.push_back({w, at, now});
+        }
+        p1Weapons = std::move(has_);
+        p1WeaponsOf = p1;
+    };
+    // The interaction button: what player 1 dropped, then what a body nearby still holds.
+    std::vector<Ref> searched;
+    const auto take_nearby = [&](CloneSlot& c, Vec3 at, bool realAmmo) {
+        for (std::size_t i = 0; i < dropped.size(); ++i) {
+            if (dist_sq(dropped[i].at, at) > 3.0f * 3.0f) continue;
+            const auto weapon = dropped[i].weapon;
+            dropped.erase(dropped.begin() + static_cast<std::ptrdiff_t>(i));
+            return stash_weapon(c, weapon, realAmmo);
+        }
+        if (loot_weapon(c, at, 3.2f, realAmmo)) return true;
+        const Ref p1 = A::PLAYER_PED_ID();
+        for (const Ref ped : world_peds()) {
+            if (!valid(ped) || same(ped, p1) || is_teammate(ped, p1, clones) || !A::DOES_ENTITY_EXIST(ped)) continue;
+            const Vec3 where = A::GET_ENTITY_COORDS(ped, true);
+            if (!finite(where) || dist_sq(where, at) > 2.2f * 2.2f || !hasIsDead || !A::IS_ENTITY_DEAD(ped)) continue;
+            if (std::any_of(searched.begin(), searched.end(), [&](Ref o) { return same(o, ped); })) continue;
+            if (searched.size() >= 64) searched.erase(searched.begin());
+            searched.push_back(ped);
+            take_item(c, realAmmo);
+            return true;
+        }
+        return false;
+    };
+    // A short press of the weapon button, as the game's: puts the weapon away, or takes the last one out.
+    const auto toggle_holster = [&](CloneSlot& c) {
+        auto& bag = bags[c.slotId];
+        const std::uint32_t cur = clone_current_weapon(c.actor, hasGetCurWpn, hasHeldWpn);
+        if (is_firearm_weapon(cur)) {
+            c.holstered = cur;
+            equip_from_bag(c, 0);
+            return true;
+        }
+        const auto can = [&](std::uint32_t w) {
+            const auto* known = coop_inventory::find(w);
+            return w && (ped_has(c, w) || ((!c.borrowed || rules.realGuns) && known && known->loadout && bag.entry(w)));
+        };
+        std::uint32_t next = can(c.holstered) ? c.holstered : 0;
+        for (const auto& e : bag.weapons)
+            if (!next && e.carried) next = e.weapon;
+        if (!next) return false;
+        equip_from_bag(c, next);
+        return true;
+    };
+    // A blow at whoever stands in front: the game's own fight, with bare hands or a melee weapon, kept to one blow
+    // at a time by the player's presses.
+    const auto strike = [&](CloneSlot& c, Vec3 at, float dx, float dy, Ref p1) {
+        const auto now = now_ms();
+        const Ref foe = find_combat_target(c.actor, at, dx, dy, 2.8f, p1, clones, hasIsDead, {}, true, g_friendlyFire);
+        if (!valid(foe) || !has("TASK_COMBAT_PED")) return false;
+        const std::uint32_t cur = clone_current_weapon(c.actor, hasGetCurWpn, hasHeldWpn);
+        const auto* known = coop_inventory::find(cur);
+        if (is_firearm_weapon(cur) && !(known && known->kind == coop_inventory::Kind::Melee)) {
+            if (!c.meleeBack) c.meleeBack = cur;
+            if (hasSetWeapon) A::SET_CURRENT_PED_WEAPON(c.actor, joaat("WEAPON_UNARMED"), true, 0, false, false, 4);
+        }
+        if (now >= c.meleeUntilMs) A::TASK_COMBAT_PED(c.actor, foe, 0, 0, 0, 0);
+        c.meleeUntilMs = now + 1100;
+        c.wasMoving = c.wasAiming = false;
+        return true;
+    };
+
+    // --- Straight walking. TASK_GO_TO_COORD_ANY_MEANS finds its own way round what it takes for an obstacle, as if
+    // walls stood there. The straight walk exists only from an entity that stays put: any object of the scenery.
+    Ref walkAnchor{};
+    Vec3 walkAnchorAt{};
+    std::uint64_t walkAnchorMs = 0;
+    const bool hasStraight = has("TASK_GO_STRAIGHT_TO_COORD_RELATIVE_TO_ENTITY") && has("GET_OFFSET_FROM_ENTITY_GIVEN_WORLD_COORDS");
+    const auto walk_anchor = [&](Vec3 near_) {
+        const auto now = now_ms();
+        if (valid(walkAnchor) && A::DOES_ENTITY_EXIST(walkAnchor)) {
+            const Vec3 at = A::GET_ENTITY_COORDS(walkAnchor, true);
+            if (finite(at) && dist_sq(at, walkAnchorAt) < 0.01f && dist_sq(at, near_) < 600.0f * 600.0f) return true;
+        }
+        walkAnchor = {};
+        if (now - walkAnchorMs < 1000) return false;
+        walkAnchorMs = now;
+        std::vector<Ref> objects(128);
+        const int n = shvi::world_get_all(SHVI_ENTITY_OBJECT, objects.data(), static_cast<int>(objects.size()));
+        float best = 600.0f * 600.0f;
+        for (int k = 0; k < n && k < static_cast<int>(objects.size()); ++k) {
+            if (!valid(objects[k]) || !A::DOES_ENTITY_EXIST(objects[k]) || (hasIsAttached && A::IS_ENTITY_ATTACHED(objects[k]))) continue;
+            const Vec3 at = A::GET_ENTITY_COORDS(objects[k], true);
+            if (!finite(at) || (hasVehicleSpeed && A::GET_ENTITY_SPEED(objects[k]) > 0.01f)) continue;
+            const float d = dist_sq(at, near_);
+            if (d < best) best = d, walkAnchor = objects[k], walkAnchorAt = at;
+        }
+        return valid(walkAnchor);
+    };
+    // Tried on the first steps: kept only if the player does move with it.
+    int straightWalk = 0;  // 0 being tried, 1 works, -1 does not
+    std::uint64_t straightSinceMs = 0;
+    Vec3 straightFrom{};
+    const auto walk_straight = [&](CloneSlot& c, Vec3 at, Vec3 dest, float pace) {
+        if (!hasStraight || straightWalk < 0 || !walk_anchor(at)) return false;
+        const Vec3 offset = A::GET_OFFSET_FROM_ENTITY_GIVEN_WORLD_COORDS(walkAnchor, dest);
+        if (!finite(offset)) return false;
+        A::TASK_GO_STRAIGHT_TO_COORD_RELATIVE_TO_ENTITY(c.actor, walkAnchor, offset, pace, 20000, 0);
+        if (straightWalk == 0) {
+            const auto now = now_ms();
+            if (!c.wasMoving || !straightSinceMs) straightSinceMs = now, straightFrom = at;
+            else if (std::hypot(at.x - straightFrom.x, at.y - straightFrom.y) > 2.0f) {
+                straightWalk = 1;
+                api->log("story_probe: straight walking works");
+            } else if (now - straightSinceMs > 2500) {
+                straightWalk = -1;
+                api->log("story_probe: straight walking does not move the player, left out");
+                return false;
+            }
+        }
+        return true;
+    };
+
     // --- Player 1 on the ground (g_p1Fall)
     const bool hasKnockOut = has("TASK_KNOCKED_OUT"), hasInvincible = has("SET_ENTITY_INVINCIBLE");
     const bool hasDamagedBy = has("HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY") && has("CLEAR_ENTITY_LAST_DAMAGE_ENTITY");
@@ -4842,6 +5016,7 @@ void run(void*) {
         const Vec3 respawnPos = inPlace ? Vec3{NAN, NAN, NAN} : spot_near_player(curPlayer, hasForward, static_cast<int>(c.slotId));
         if (finite(respawnPos)) {
             A::SET_ENTITY_COORDS(c.actor, respawnPos, false, false, false, false, -1.0f);
+        c.guardFreeUntilMs = now_ms() + 2000;
         }
         lock_clone_ai(c.actor, curPlayer, c.usesNpcAppearance);
         c.isDowned = false;
@@ -4864,6 +5039,51 @@ void run(void*) {
         if (hasClearTask) A::CLEAR_PED_TASKS(ped, true, true);
         if (hasSecondaryTask) A::CLEAR_PED_SECONDARY_TASK(ped);
     };
+
+    // The body answers to its player alone. The game's scripts still know the real Jason or Lucia, and their
+    // companion's behaviour walks them off or puts them elsewhere: undone here, unless a scene or a mission insists.
+    const auto guard_body = [&](CloneSlot& c, Vec3 at, bool input, bool busy) {
+        const auto now = now_ms();
+        if (input) c.lastInputMs = now;
+        if (now - c.guardSinceMs > 30000) c.guardSinceMs = now, c.guardFixes = 0;
+        const bool judged = !busy && finite(at) && now >= c.guardFreeUntilMs && c.guardFixes < 12;
+        if (judged && finite(c.guardAt) && now - c.guardMs < 300 && dist_sq(at, c.guardAt) > 6.0f * 6.0f) {
+            ++c.guardFixes;
+            char line[200];
+            std::snprintf(line, sizeof(line), "story_probe: player %zu was moved %.0f m by the game, put back (%d)",
+                          c.slotId + 2, std::sqrt(dist_sq(at, c.guardAt)), c.guardFixes);
+            api->log(line);
+            A::SET_ENTITY_COORDS(c.actor, c.guardAt, false, false, false, false, -1.0f);
+            clear_npc_behavior(c.actor);
+            c.wasMoving = false;
+            c.lastTaskHdgRad = -10.0f;
+            c.guardMs = now;
+            c.guardFreeUntilMs = now + 200;
+            c.guardWalkAt = {NAN, NAN, NAN};
+            return;
+        }
+        c.guardAt = at;
+        c.guardMs = now;
+        if (!judged || input || now - c.lastInputMs < 700) {
+            c.guardWalkAt = at;
+            c.guardWalkMs = now;
+            return;
+        }
+        if (now - c.guardWalkMs < 400) return;
+        const float gone = finite(c.guardWalkAt) ? std::hypot(at.x - c.guardWalkAt.x, at.y - c.guardWalkAt.y) : 0.0f;
+        c.guardWalkAt = at;
+        c.guardWalkMs = now;
+        if (gone < 0.35f) return;
+        ++c.guardFixes;
+        char line[160];
+        std::snprintf(line, sizeof(line), "story_probe: player %zu walked %.1f m without their player, stopped (%d)", c.slotId + 2, gone, c.guardFixes);
+        api->log(line);
+        lock_clone_ai(c.actor, A::PLAYER_PED_ID(), c.usesNpcAppearance);
+        clear_npc_behavior(c.actor);
+        if (hasStand) A::TASK_STAND_STILL(c.actor, -1);
+        c.wasMoving = false;
+    };
+
 
     std::vector<Ref> retiredActors;
     // 4PlayersCoop v1.1.0 (vyksav), adapted for TwinPort on 2026-12-18.
@@ -5166,6 +5386,9 @@ void run(void*) {
     // A player who has just become a copy of the other protagonist: take the real one instead, if the story lets us.
     std::optional<std::size_t> wantReal;
     std::string realAnswer;               // the last answer, logged when it changes
+    int realRefusals = 0;
+    std::uint64_t realAgainAtMs = 0;
+    std::size_t realAgainSlot = 0;
     std::uint64_t nextPartnerLookMs = 0;
     // The story shows a scene of its own (a cutscene, a change of protagonist, a black screen): one whole
     // picture, and nobody but the game moves the actors.
@@ -5644,6 +5867,8 @@ void run(void*) {
                 view.cameraStyle = coopCam.style == CoopCamera::Smart ? tr("camera.smart", "Smart")
                     : coopCam.style == CoopCamera::Aerial ? tr("camera.aerial", "Aerial") : tr("camera.classic", "Classic");
                 view.markersEnabled = rules.markers;
+                view.audioFrom = rules.audioFrom;
+                view.realGuns = rules.realGuns;
                 view.friendlyFire = rules.friendlyFire;
                 view.unlimitedAmmo = rules.unlimitedAmmo;
                 view.autoRevive = rules.autoRevive;
@@ -5764,6 +5989,14 @@ void run(void*) {
                         break;
                     case coop_menu::Operation::ToggleAmmo:
                         rules.unlimitedAmmo = !rules.unlimitedAmmo;
+                        save_rules();
+                        break;
+                    case coop_menu::Operation::CycleAudio:
+                        rules.audioFrom = (rules.audioFrom + 1) % 3;
+                        save_rules();
+                        break;
+                    case coop_menu::Operation::ToggleRealGuns:
+                        rules.realGuns = !rules.realGuns;
                         save_rules();
                         break;
                     case coop_menu::Operation::ToggleRevive:
@@ -6177,6 +6410,10 @@ void run(void*) {
         };
         tryPartner.poll(tNow);
         tryTalk.poll(tNow);
+        if (realAgainAtMs && tNow >= realAgainAtMs && !storyScene) {
+            realAgainAtMs = 0;
+            if (!wantReal && !storySwap) wantReal = realAgainSlot;
+        }
         if (wantReal && !tryPartner.allowed()) wantReal.reset();
         if (wantReal && !storySwap && !storyScene) {
             const std::size_t slot = *wantReal;
@@ -6216,8 +6453,19 @@ void run(void*) {
             auto& swap = *storySwap;
             const auto target = find_active_clone(clones, swap.slot);
             const bool gone = !valid(swap.ped) || !A::DOES_ENTITY_EXIST(swap.ped);
+            // The game hides them again for a while after they are called: shown until they stay.
+            const bool hidden = !gone && hasIsVisible && !A::IS_ENTITY_VISIBLE(swap.ped);
+            const bool insist = swap.borrowed && hidden && tNow - swap.startMs < 7000 && target != clones.end();
+            if (insist) {
+                swap.visibleTicks = 0;
+                if (hasFreeze) A::FREEZE_ENTITY_POSITION(swap.ped, false);
+                if (hasSetVisible) A::SET_ENTITY_VISIBLE(swap.ped, true);
+                const Vec3 to = A::GET_ENTITY_COORDS(target->actor, true), at = A::GET_ENTITY_COORDS(swap.ped, true);
+                if (finite(to) && (!finite(at) || dist_sq(at, to) > 5.0f * 5.0f))
+                    A::SET_ENTITY_COORDS(swap.ped, Vec3{to.x + 1.2f, to.y, to.z}, false, false, false, false, -1.0f);
+            }
             const char* refused = target == clones.end() || !same(target->actor, swap.oldActor) ? "cancelled"
-                : gone ? "gone" : hasIsVisible && !(swap.borrowed && tNow - swap.startMs < 300) && !A::IS_ENTITY_VISIBLE(swap.ped) ? "hidden by the story" : nullptr;
+                : gone ? "gone" : hidden && !insist ? "hidden by the story" : nullptr;
             char line[160];
             if (refused) {
                 // Only undo what we did: despawn a character we spawned, put a story one back where it stood.
@@ -6237,6 +6485,7 @@ void run(void*) {
                     api->log(line);
                 }
                 if (!swap.borrowed) set_status((swap.name + " is not playable at this point of the story").c_str());
+                else if (++realRefusals < 5) realAgainAtMs = tNow + 8000, realAgainSlot = swap.slot;
                 storySwap.reset();
             } else if (++swap.visibleTicks >= 20 && tNow - swap.startMs >= 750) {
                 const Ref ped = swap.ped;
@@ -6289,7 +6538,13 @@ void run(void*) {
                 if (c.borrowed && c.storyCheckUntilMs == 0) {
                     const Vec3 at = A::GET_ENTITY_COORDS(c.actor, true);
                     const bool lost = (hasIsVisible && !A::IS_ENTITY_VISIBLE(c.actor)) || !finite(at) || at.z > 1500.0f;
-                    if (!lost) c.lostSinceMs = 0;
+                    // Hidden where they stand: shown again. The story takes them back only by sending them away.
+                    if (lost && finite(at) && at.z <= 1500.0f && hasSetVisible && c.guardFixes < 12) {
+                        ++c.guardFixes;
+                        A::SET_ENTITY_VISIBLE(c.actor, true);
+                        if (hasFreeze) A::FREEZE_ENTITY_POSITION(c.actor, false);
+                        c.lostSinceMs = 0;
+                    } else if (!lost) c.lostSinceMs = 0;
                     else if (!c.lostSinceMs) c.lostSinceMs = tNow;
                     else if (tNow - c.lostSinceMs >= 1500) {
                         c.borrowedTaken = true;
@@ -6736,6 +6991,7 @@ void run(void*) {
                     if (finite(target)) {
                         if (hasClearTask) A::CLEAR_PED_TASKS(c.actor, true, true);
                         A::SET_ENTITY_COORDS(c.actor, target, false, false, false, false, -1.0f);
+                        c.guardFreeUntilMs = tNow + 2000;
                         lock_clone_ai(c.actor, player, c.usesNpcAppearance);
                         if (hasStand) A::TASK_STAND_STILL(c.actor, -1);
                         c.wasMoving = false;
@@ -7128,7 +7384,38 @@ void run(void*) {
             // The game's clock stands still in its pause menu.
             const int clock = hasGameTimer ? A::GET_GAME_TIMER() : 0;
             if (clock != lastGameClock || !hasGameTimer) lastGameClock = clock, gameClockMs = tNow;
-            secondView.tell_interface(p1NativeAim, tNow < p1WheelUntilMs, tNow - gameClockMs >= 300);
+            const unsigned wheel = secondView.tell_interface(p1NativeAim, tNow < p1WheelUntilMs, tNow - gameClockMs >= 300);
+            const bool wheelOpen = wheel ? wheel == 2 : tNow < p1WheelUntilMs;
+            // The wheel's blur is an effect of the whole scene: it would cover player 2's half as well.
+            if (wheelOpen && secondView.on() && !clones.empty() && has("ANIMPOSTFX_STOP_ALL")) A::ANIMPOSTFX_STOP_ALL();
+            const bool twoViews = secondView.on() && !clones.empty() && secondView.shown.ok && hasCamCoord && !storyScene;
+            secondView.hear_from(twoViews ? static_cast<unsigned>(rules.audioFrom) : 0u,
+                                 twoViews ? A::GET_GAMEPLAY_CAM_COORD() : Vec3{}, secondView.shown.pos);
+        }
+        // Traffic far from player 1 moves on rails, without real collisions: cars went through player 2, and none
+        // could be stopped or taken. Those near player 2 get their physics back.
+        if (tNow >= nextTrafficMs && has("SET_DISABLE_SUPERDUMMY")) {
+            nextTrafficMs = tNow + 500;
+            std::vector<Ref> now;
+            const Vec3 me = valid(player) ? A::GET_ENTITY_COORDS(player, true) : Vec3{NAN, NAN, NAN};
+            const Vec3 other = !clones.empty() && valid(clones[0].actor) ? A::GET_ENTITY_COORDS(clones[0].actor, true) : Vec3{NAN, NAN, NAN};
+            if (!storyScene && finite(me) && finite(other) && dist_sq(me, other) > 25.0f * 25.0f) {
+                std::vector<Ref> vehs(256);
+                const int n = shvi::world_get_all(SHVI_ENTITY_VEHICLE, vehs.data(), static_cast<int>(vehs.size()));
+                for (int k = 0; k < n && k < static_cast<int>(vehs.size()) && now.size() < 24; ++k) {
+                    if (!valid(vehs[k]) || !A::DOES_ENTITY_EXIST(vehs[k])) continue;
+                    const Vec3 at = A::GET_ENTITY_COORDS(vehs[k], true);
+                    if (finite(at) && dist_sq(at, other) < 45.0f * 45.0f) now.push_back(vehs[k]);
+                }
+            }
+            const auto in = [](const std::vector<Ref>& list, Ref v) {
+                return std::any_of(list.begin(), list.end(), [&](Ref o) { return same(o, v); });
+            };
+            for (const Ref v : now)
+                if (!in(realTraffic, v)) A::SET_DISABLE_SUPERDUMMY(v, true);
+            for (const Ref v : realTraffic)
+                if (!in(now, v) && A::DOES_ENTITY_EXIST(v)) A::SET_DISABLE_SUPERDUMMY(v, false);
+            realTraffic = std::move(now);
         }
 #ifdef TWINPORT_TEST_HOOKS
         {   static bool lastP1NativeAim = false;
@@ -7686,6 +7973,7 @@ void run(void*) {
                 const Vec3 spot = spot_near_player(player, hasForward, static_cast<int>(c.slotId));
                 if (finite(clonePositions[i]) && finite(ppos) && finite(spot) && dist_sq(clonePositions[i], ppos) > 60.0f * 60.0f)
                     A::SET_ENTITY_COORDS(c.actor, spot, false, false, false, false, -1.0f);
+                    c.guardFreeUntilMs = tNow + 2000;
             }
 
             // Keep downed clones dead until the player manually revives them from the Co-op menu
@@ -7842,7 +8130,13 @@ void run(void*) {
             }
 
             sync_bag(c, realAmmo);
+            watch_drops(player, !storyScene && !protDeadOrBusted && !p1Down.down);
             const bool reloadHoldsBody = tick_reload(c, tNow, inVeh);
+            if (c.meleeBack && tNow >= c.meleeUntilMs + 500) {
+                const std::uint32_t back = c.meleeBack;
+                c.meleeBack = 0;
+                if (!inVeh && ped_has(c, back) && hasSetWeapon) A::SET_CURRENT_PED_WEAPON(c.actor, back, true, 0, false, false, 4);
+            }
             const InputDevice device = legacyDemo
                 ? demo_device(c.slotId, g_demoTarget, primaryPad, clones)
                 : g_demoTarget == c.slotId + 1 ? primaryPad : c.device;
@@ -7904,8 +8198,17 @@ void run(void*) {
             }
             const float camFx = ownFx, camFy = ownFy, camRx = ownRx, camRy = ownRy;
             const NativeAimFlags aimFlags = ownAim;
+            {
+                const bool input = std::hypot(in.moveFwd, in.moveRight) > 0.08f || in.aim || in.fire || in.jumpPressed || in.vehTogglePressed;
+                const bool busy = inVeh || valid(c.targetVeh) || c.jacking || tNow < c.meleeUntilMs + 300 || tNow < c.scenarioUntilMs ||
+                    tNow < interactUntilMs + 500 || reloadHoldsBody || tNow < c.assignedVehUntilMs || tNow < c.leavePendingUntilMs ||
+                    (c.lastJumpMs && tNow - c.lastJumpMs < 2600) || c.underCloseAttack || storySwap ||
+                    (hasInAir && A::IS_ENTITY_IN_AIR(c.actor)) || (hasIsRagdoll && A::IS_PED_RAGDOLL(c.actor)) ||
+                    (hasFalling && A::IS_PED_FALLING(c.actor));
+                guard_body(c, cpos, input, busy);
+            }
             // Never let native AI start autonomous combat or fleeing on a clone when its player isn't aiming/firing
-            if (!inVeh && !in.aim && !in.fire && !valid(c.targetVeh) &&
+            if (!inVeh && tNow >= c.meleeUntilMs && !in.aim && !in.fire && !valid(c.targetVeh) &&
                 ((hasInCombat && A::IS_PED_IN_COMBAT(c.actor, Ref{})) ||
                  (c.usesNpcAppearance && hasFleeing && A::IS_PED_FLEEING(c.actor)))) {
                 // Not at every tick: a protagonist the game keeps "in combat" would never take a step.
@@ -7934,7 +8237,7 @@ void run(void*) {
                      (hasInCombat && A::IS_PED_IN_COMBAT(closeAttacker, c.actor)));
                 if (!attackerHostile) closeAttacker = {};
                 c.underCloseAttack = cloneRagdoll || cloneInMelee || attackerHostile;
-                const bool breakFreeRequested = c.underCloseAttack && (in.jumpPressed || in.interactPressed);
+                const bool breakFreeRequested = c.underCloseAttack && (in.jumpPressed || (in.interactPressed && tNow >= c.meleeUntilMs + 400));
                 if (breakFreeRequested && (tNow - c.lastBreakFreeMs >= 450)) {
                     c.lastBreakFreeMs = tNow;
                     if (hasClearTaskImm && !cloneRagdoll) A::CLEAR_PED_TASKS_IMMEDIATELY(c.actor, true, true);
@@ -7972,21 +8275,41 @@ void run(void*) {
                         in.interactPressed = false;
                         if (scheduleSync) pendingTeamWeaponSyncAtMs = tNow + 450;
                         if (c.pickedItem) take_item(c, realAmmo);
-                    } else if (loot_weapon(c, cpos, 3.2f, realAmmo)) {
+                    } else if (take_nearby(c, cpos, realAmmo)) {
                         in.interactPressed = false;
                     }
+                }
+                // Nothing to pick up: a blow at whoever is in front, else the use of what stands here (a bench, a
+                // wall to lean on, a machine), as far as the game offers it to anyone but player 1.
+                if (in.interactPressed) {
+                    if (strike(c, cpos, camFx, camFy, player)) {
+                        in.interactPressed = false;
+                    } else if (has("TASK_USE_NEAREST_SCENARIO_TO_COORD") && !c.wasMoving && !in.aim && std::hypot(in.moveFwd, in.moveRight) < 0.08f) {
+                        A::TASK_USE_NEAREST_SCENARIO_TO_COORD(c.actor, cpos, 1.8f, -1, false, false, false, false);
+                        c.scenarioUntilMs = tNow + 600000;
+                        in.interactPressed = false;
+                    }
+                }
+                if (c.scenarioUntilMs && (std::hypot(in.moveFwd, in.moveRight) > 0.3f || in.aim || in.fire || in.jumpPressed)) {
+                    c.scenarioUntilMs = 0;
+                    if (hasClearTask) A::CLEAR_PED_TASKS(c.actor, true, true);
+                    c.wasMoving = false;
                 }
             }
 
             if (!inVeh && valid(c.targetVeh)) {
                 const Ref vehicle = c.targetVeh;
                 const bool exists = A::DOES_ENTITY_EXIST(vehicle);
-                const bool conflict = exists && (seat_occupied(vehicle, c.targetSeat, c.actor) ||
-                    (hasIsJacking && A::IS_PED_JACKING(c.actor)));
+                // A driver of the city's is there to be pulled out; a teammate never.
+                const Ref sitting = exists && c.jacking ? A::GET_PED_IN_VEHICLE_SEAT(vehicle, c.targetSeat) : Ref{};
+                const bool ally = valid(sitting) && (same(sitting, player) || is_already_tracked(sitting));
+                const bool conflict = exists && (c.jacking ? ally : (seat_occupied(vehicle, c.targetSeat, c.actor) ||
+                    (hasIsJacking && A::IS_PED_JACKING(c.actor))));
                 const bool cancel = in.vehTogglePressed || in.jumpPressed || in.aim;
                 if (exists && !conflict && !cancel && tNow < c.targetVehUntilMs) continue;
 
                 const int intendedSeat = c.targetSeat;
+                c.jacking = false;
                 const bool stuckAsPassenger = exists && !conflict && !cancel && intendedSeat >= 0;
                 cancel_vehicle_entry(c.actor);
                 clear_clone_veh_target(c);
@@ -8116,7 +8439,12 @@ void run(void*) {
                         reclaimWheel = !allyHasWheel && reclaimWheel &&
                             can_reclaim_guarded_wheel(vehicle, c.actor, exclusiveVehicle, exclusiveDriver,
                                                       playerApproach, clones, tNow);
-                        const auto seat = reclaimWheel ? std::optional<int>{kDriverSeat} :
+                        // The city's drivers are pulled out, as player 1 does.
+                        const Ref driver = !allyHasWheel && !preferPassenger && !reclaimWheel && hasGetSeat
+                            ? A::GET_PED_IN_VEHICLE_SEAT(vehicle, kDriverSeat) : Ref{};
+                        const bool jack = valid(driver) && hasEnterVeh && !c.usesNpcAppearance && !same(driver, player) &&
+                            !is_already_tracked(driver) && !(same(playerVehicle, vehicle) && valid(player));
+                        const auto seat = reclaimWheel || jack ? std::optional<int>{kDriverSeat} :
                             (allyHasWheel || preferPassenger)
                                 ? free_passenger_seat(vehicle, hasSeatFree, playerApproach, clones, c.actor, tNow)
                                 : choose_vehicle_seat(vehicle, hasSeatFree, playerApproach, clones, c.actor, tNow);
@@ -8161,8 +8489,9 @@ void run(void*) {
                             c.targetVeh = vehicle;
                             c.targetSeat = *seat;
                             const int entryMs = *seat == kDriverSeat ? kVehicleEntryTimeoutMs : 5000;
+                            c.jacking = jack;
                             c.targetVehUntilMs = tNow + entryMs;
-                            A::TASK_ENTER_VEHICLE(c.actor, vehicle, entryMs, *seat, 2.0f, 1);
+                            A::TASK_ENTER_VEHICLE(c.actor, vehicle, entryMs, *seat, 2.0f, jack ? 1 | 8 : 1);  // 8: whoever sits there is pulled out
 #ifdef TWINPORT_TEST_HOOKS
                             {
                                 char vb[160];
@@ -8344,13 +8673,18 @@ void run(void*) {
                 continue;
             }
 
-            if (in.weaponCyclePressed && !next_in_bag(c)) {
+            if (in.weaponCyclePressed && !toggle_holster(c)) {
                 cycle_clone_weapon(c, c.slotId + 1, hasGiveWpnCol, hasHasWeapon, hasSetWeapon, hasGetCurWpn,
                                    hasBestWpn, hasHeldWpn);
             }
             if (reloadHoldsBody) continue;
-            // B/Circle picks up; with nothing to pick up it reloads, as RB/R1 does.
-            if (in.reloadPressed || in.interactPressed) {
+            // A blow is let through; walking off ends it.
+            if (tNow < c.meleeUntilMs) {
+                if (std::hypot(in.moveFwd, in.moveRight) < 0.6f || tNow + 500 < c.meleeUntilMs) continue;
+                c.meleeUntilMs = tNow;
+                clear_npc_behavior(c.actor);
+            }
+            if (in.reloadPressed) {
                 reload_clone(c, clone_effective_weapon(c, hasGetCurWpn, hasHeldWpn), tNow, hasMakeReload, hasMaxClip, realAmmo);
             }
 
@@ -8367,8 +8701,9 @@ void run(void*) {
                                                     ownView ? &secondView.shown : nullptr);
                 // As in a vehicle: aiming with empty hands draws a gun.
                 if (in.aim && !c.drewToAim && !is_firearm_weapon(clone_effective_weapon(c, hasGetCurWpn, hasHeldWpn))) {
-                    cycle_clone_weapon(c, c.slotId + 1, hasGiveWpnCol, hasHasWeapon, hasSetWeapon, hasGetCurWpn,
-                                       hasBestWpn, hasHeldWpn);
+                    if (!toggle_holster(c))
+                        cycle_clone_weapon(c, c.slotId + 1, hasGiveWpnCol, hasHasWeapon, hasSetWeapon, hasGetCurWpn,
+                                           hasBestWpn, hasHeldWpn);
                 }
                 if (in.aim != c.drewToAim) {
                     c.drewToAim = in.aim;
@@ -8417,14 +8752,10 @@ void run(void*) {
 
                 if (!armedNow) {
                     // Unarmed: hit whoever stands closest, like player 1's melee
-                    if (in.fire && hasCombatPed && (freshAim || (tNow - c.lastAimTaskMs >= 2000))) {
+                    if (in.fire && tNow + 500 >= c.meleeUntilMs) {
                         float adx = 0.0f, ady = 0.0f, adz = 0.0f;
                         coop_aim::direction(c.aim, adx, ady, adz);
-                        const Ref foe = find_combat_target(c.actor, cpos, adx, ady, 3.0f, player, clones, hasIsDead, {}, true, true);
-                        if (valid(foe)) {
-                            A::TASK_COMBAT_PED(c.actor, foe, 0, 0, 0, 0);
-                            c.lastAimTaskMs = tNow;
-                        }
+                        strike(c, cpos, adx, ady, player);
                     }
                     continue;
                 }
@@ -8528,7 +8859,28 @@ void run(void*) {
                 c.lastJumpMs = tNow;
                 if (hasMoveRate) A::SET_PED_MOVE_RATE_OVERRIDE(c.actor, 1.0f);
                 c.wasMoving = false;
-                A::TASK_JUMP(c.actor, false);
+                // Over what stands in the way, in the direction pushed: something at the knees and nothing over the
+                // head is climbed; a jump would only bump into it.
+                const float jx = camFx * in.moveFwd + camRx * in.moveRight, jy = camFy * in.moveFwd + camRy * in.moveRight;
+                const float jl = std::hypot(jx, jy);
+                Vec3 ahead = hasForward ? A::GET_ENTITY_FORWARD_VECTOR(c.actor) : Vec3{0, 1, 0};
+                if (jl > 0.3f) {
+                    ahead = {jx / jl, jy / jl, 0};
+                    if (hasHeading) A::SET_ENTITY_HEADING(c.actor, wrap_rad(std::atan2(-ahead.x, ahead.y)));
+                }
+                bool climb = false;
+                if (hasShapeTest && has("TASK_CLIMB") && finite(ahead) && finite(cpos)) {
+                    Vec3 at{};
+                    const auto wall = [&](float z) {
+                        at = {};
+                        const Vec3 a{cpos.x, cpos.y, cpos.z + z}, b{cpos.x + ahead.x * 1.4f, cpos.y + ahead.y * 1.4f, cpos.z + z};
+                        return probe_line(a, b, c.actor, at) && finite(at) && (at.x || at.y || at.z) && dist_sq(a, at) < 1.35f * 1.35f;
+                    };
+                    climb = (wall(-0.45f) || wall(0.15f)) && !wall(1.75f);
+                }
+                if (climb) A::TASK_CLIMB(c.actor, true);
+                else A::TASK_JUMP(c.actor, false);
+                c.climbCheckMs = climb ? 0 : tNow + 320;
                 continue;
             }
             if (c.lastJumpMs) {
@@ -8539,6 +8891,14 @@ void run(void*) {
                      (hasFalling && A::IS_PED_FALLING(c.actor)) ||
                      (hasJumping && A::IS_PED_JUMPING(c.actor)) ||
                      (hasVaulting && A::IS_PED_VAULTING(c.actor)));
+                if (c.climbCheckMs && tNow >= c.climbCheckMs) {
+                    c.climbCheckMs = 0;
+                    if (!airborne && has("TASK_CLIMB")) {
+                        A::TASK_CLIMB(c.actor, true);
+                        c.lastJumpMs = tNow;
+                        continue;
+                    }
+                }
                 if (jump_still_running(since, airborne)) continue;
                 if (since < 2600) c.lastJumpMs = tNow - 2600; // ended: query the natives only once
             }
@@ -8572,7 +8932,7 @@ void run(void*) {
                         // 0.9.2: a 4.5 m goal made running/sprinting P2 brake for arrival before each refresh.
                         const float lead = 6.0f + pace * 3.5f;  // further than 0.9 s takes them
                         const Vec3 dest{cpos.x + dx * lead, cpos.y + dy * lead, cpos.z};
-                        A::TASK_GO_TO_COORD_ANY_MEANS(c.actor, dest, pace, Ref{}, false, 0, 0.0f);
+                        if (!walk_straight(c, cpos, dest, pace)) A::TASK_GO_TO_COORD_ANY_MEANS(c.actor, dest, pace, Ref{}, false, 0, 0.0f);
                         c.lastWalkTaskMs = tNow;
                         c.lastTaskHdgRad = heading;
                         c.lastWalkPace = pace;
@@ -8953,7 +9313,9 @@ void run(void*) {
                     const auto& bag = bags[c.slotId];
                     std::uint32_t weapon = 0;
                     if (c.weaponWheel.open) {
-                        coop_wheel::append_wheel(reticles, wheel_slots(c.weaponWheel, bag, rules.unlimitedAmmo), c.weaponWheel.slot, W, H);
+                        coop_wheel::append_wheel(reticles, wheel_slots(c.weaponWheel, bag, rules.unlimitedAmmo, c.clipWeapon == bag.held ? c.clipAmmoLeft : -1),
+                                                 c.weaponWheel.slot, upper_ascii(tr("wheel.title", "Weapons")),
+                                                 upper_ascii(tr("wheel.in_hand", "In hand")), W, H);
                     } else if (hasGetCurWpn && A::GET_CURRENT_PED_WEAPON(c.actor, shvi_p2u(&weapon), 0, false) && is_firearm_weapon(weapon)) {
                         const auto* known = coop_inventory::find(weapon);
                         const auto kind = known ? known->kind : coop_inventory::Kind::Rifle;

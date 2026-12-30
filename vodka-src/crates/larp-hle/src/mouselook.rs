@@ -1297,6 +1297,11 @@ pub fn radial_wheel_active() -> bool {
     }
 }
 
+/// TwinPort: [`radial_wheel_active`], or `None` where the title's screens cannot be read.
+pub fn radial_wheel() -> Option<bool> {
+    (BASE.load(Ordering::Acquire) != 0).then(radial_wheel_active)
+}
+
 /// Why the mouse is not the look's now, of the title's screens: frontend,
 /// pause, no player yet, the pause or shop menu, a modal; `None` in the
 /// world (the weapon wheel included).

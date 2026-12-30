@@ -21,14 +21,17 @@ struct Rules {
     bool dynamicCamera = true;
     int cameraStyle = 1;  // index in kCameraStyles, same order as CoopCamera::Style
     coop_aim::Mode aimMode = coop_aim::Mode::Auto;  // players 2 to 4
+    int audioFrom = 2;      // the sound in split screen: 0 player 1, 1 player 2, 2 both
+    bool realGuns = false;  // the game's own Jason or Lucia as player 2 may be given found guns: it replaces theirs
     bool operator==(const Rules& o) const {
         return friendlyFire == o.friendlyFire && unlimitedAmmo == o.unlimitedAmmo && autoRevive == o.autoRevive &&
                markers == o.markers && healthBars == o.healthBars && dynamicCamera == o.dynamicCamera &&
-               cameraStyle == o.cameraStyle && aimMode == o.aimMode;
+               cameraStyle == o.cameraStyle && aimMode == o.aimMode && audioFrom == o.audioFrom && realGuns == o.realGuns;
     }
 };
 
 inline constexpr const char* kCameraStyles[] = {"classic", "smart", "aerial"};
+inline constexpr const char* kAudioFrom[] = {"player1", "player2", "both"};
 
 inline bool parse_switch(const std::string& value, bool fallback) {
     if (value == "on" || value == "1" || value == "true") return true;
@@ -52,6 +55,9 @@ inline Rules parse(const std::string& text) {
     rules.dynamicCamera = parse_switch(get("dynamic_camera"), rules.dynamicCamera);
     for (int i = 0; i < 3; ++i)
         if (get("camera_style") == kCameraStyles[i]) rules.cameraStyle = i;
+    for (int i = 0; i < 3; ++i)
+        if (get("audio_from") == kAudioFrom[i]) rules.audioFrom = i;
+    rules.realGuns = parse_switch(get("real_characters_take_guns"), rules.realGuns);
     for (int i = 0; i < 3; ++i) {
         if (get("aim_assist") == coop_aim::kLegacyKeys[i]) rules.aimMode = static_cast<coop_aim::Mode>(i);
         if (get("aim_mode") == coop_aim::kModeKeys[i]) rules.aimMode = static_cast<coop_aim::Mode>(i);
@@ -69,6 +75,8 @@ inline std::string serialize(const Rules& rules) {
            "markers = " + on(rules.markers) + "\n" +
            "dynamic_camera = " + on(rules.dynamicCamera) + "\n" +
            "camera_style = " + kCameraStyles[rules.cameraStyle] + "\n" +
+           "audio_from = " + kAudioFrom[rules.audioFrom] + "\n" +
+           "real_characters_take_guns = " + on(rules.realGuns) + "\n" +
            "aim_mode = " + coop_aim::kModeKeys[static_cast<int>(rules.aimMode)] + "\n";
 }
 

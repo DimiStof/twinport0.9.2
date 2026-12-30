@@ -16,7 +16,7 @@
 namespace coop_inventory {
 
 // In the order of the wheel, clockwise from its top.
-enum class Kind { Melee, Pistol, Smg, Rifle, Sniper, Heavy, Shotgun, Item, Count };
+enum class Kind { Pistol, Smg, Melee, Sniper, Heavy, Shotgun, Rifle, Item, Count };
 
 struct Weapon {
     std::uint32_t hash;

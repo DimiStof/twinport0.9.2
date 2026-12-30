@@ -155,14 +155,23 @@ static void test_inventory() {
     expect(!step(false, 0, 0, false, 1100).made && in.weaponCyclePressed, "A tap goes to the next weapon.");
     for (std::uint64_t t = 1200; t <= 1500; t += 20) step(true, 0, 0, false, t);
     expect(player2.weaponWheel.open && player2.weaponWheel.selected() == bag.held, "The wheel opens on the weapon in hand.");
-    step(true, 1, -1, false, 1520);  // rifles: the fourth slot
+    step(true, -1, 0, false, 1520);  // rifles: on the left
     expect(player2.weaponWheel.selected() == 0x298D4E30u && in.aimRight == 0, "The right stick chooses, and does not turn the view.");
     const auto choice = step(false, 0, 0, false, 1540);
     expect(choice.made && choice.weapon == 0x298D4E30u && !player2.weaponWheel.open, "Letting go takes the weapon.");
     shvi::ui::DrawList drawn;
-    coop_wheel::append_wheel(drawn, wheel_slots(player2.weaponWheel, bag, false), 3, 1.0f, 2.0f);
+    const auto shown = wheel_slots(player2.weaponWheel, bag, false, 12);
+    coop_wheel::append_wheel(drawn, shown, 3, "WEAPONS", "IN HAND", 1.0f, 2.0f);
     for (const auto& d : drawn)
         expect(d.x >= -0.001f && d.x + d.w <= 1.001f && d.y >= -0.001f && d.y + d.h <= 2.001f, "The wheel stays in its player's half.");
+    drawn.clear();
+    coop_wheel::append_wheel(drawn, shown, 3, "WEAPONS", "IN HAND", 2.0f, 1.0f);
+    for (const auto& d : drawn)
+        expect(d.x >= -0.001f && d.x + d.w <= 2.001f && d.y >= -0.001f && d.y + d.h <= 1.001f, "Nor out of a wide half.");
+    coop_rules::Rules rules;
+    rules.audioFrom = 1;
+    rules.realGuns = true;
+    expect(coop_rules::parse(coop_rules::serialize(rules)) == rules, "The sound and found guns choices are kept.");
 
     expect(line_meets_body({0, 0, 1}, {0, 40, 1}, {0, 10, 1}) == 1 && line_meets_body({0, 0, 1.7f}, {0, 40, 1.7f}, {0, 10, 1}) == 2 &&
            line_meets_body({0, 0, 1}, {0, 40, 1}, {1, 10, 1}) == 0 && line_meets_body({0, 0, 1}, {0, 40, 1}, {0, -10, 1}) == 0 &&

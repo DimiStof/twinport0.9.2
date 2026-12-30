@@ -20,7 +20,8 @@ enum class Operation {
     ToggleAppearance, BorrowNearby, BorrowAimed, BorrowQuickNearest, SetCloneCharacter,
     CopyWeaponsToClone, CopyWeaponsToAll, CycleCloneWeapon, SetCloneWeapon,
     ToggleClonePickups, ToggleSharePickups, CameraStyle, ToggleMarkers,
-    ToggleFriendlyFire, ToggleAmmo, ToggleRevive, CycleHealthBars, CycleAimMode, SwapSplit
+    ToggleFriendlyFire, ToggleAmmo, ToggleRevive, CycleHealthBars, CycleAimMode, SwapSplit,
+    CycleAudio, ToggleRealGuns
 };
 enum class SlotState { Empty, Creating, Active, Failed, Removing };
 
@@ -95,6 +96,8 @@ struct View {
     bool autoRevive = false;
     int healthBars = 3;  // coop_health::Mode: off, HUD, above heads, both
     int aimMode = 2;     // coop_aim::Mode: free, assisted, auto
+    int audioFrom = 2;   // the sound: 0 player 1, 1 player 2, 2 both
+    bool realGuns = false;
     int splitLayout = 0; // 0 one picture, 1 top and bottom, 2 side by side
     std::string language;
     int languageGeneration = 0;
@@ -102,7 +105,7 @@ struct View {
         return languageGeneration == other.languageGeneration && language == other.language &&
             friendlyFire == other.friendlyFire && unlimitedAmmo == other.unlimitedAmmo &&
             autoRevive == other.autoRevive && healthBars == other.healthBars && aimMode == other.aimMode &&
-            splitLayout == other.splitLayout &&
+            splitLayout == other.splitLayout && audioFrom == other.audioFrom && realGuns == other.realGuns &&
             protagonist == other.protagonist && protagonistDevices == other.protagonistDevices &&
             clones == other.clones && hasClones == other.hasClones &&
             cameraAvailable == other.cameraAvailable && cameraSelected == other.cameraSelected &&
@@ -184,6 +187,10 @@ public:
             Button(camera, tr("menu.display.split_button", "Split screen"), {Operation::SwapSplit})
                 .Tag(split, kStatus)
                 .Hint(tr("menu.display.split_hint", "A: top/bottom or left/right. TwinPort keeps the choice"));
+            Button(camera, tr("menu.audio", "Sound heard from"), {Operation::CycleAudio})
+                .Tag(view.audioFrom == 0 ? tr("menu.audio.p1", "Player 1") : view.audioFrom == 1 ? tr("menu.audio.p2", "Player 2")
+                                                                              : tr("menu.audio.both", "Both"), kStatus)
+                .Hint(tr("menu.audio.hint", "In split screen: whose place in the world the sound is heard from"));
         } else if (view.cameraAvailable) {
             Button(camera, tr("menu.camera.dynamic", "Dynamic camera"), {Operation::Camera})
                 .Tag(onOff(view.cameraSelected), onTag(view.cameraSelected))
@@ -224,6 +231,9 @@ public:
         Button(rules, tr("menu.rules.revive", "Revive"), {Operation::ToggleRevive})
             .Tag(view.autoRevive ? tr("menu.rules.revive_auto", "Automatic") : tr("menu.rules.revive_manual", "Manual"), kTagOn)
             .Hint(tr("menu.rules.revive_hint", "Manual: stand next to a downed teammate to revive them. Automatic: they get up after 5 seconds"));
+        Button(rules, tr("menu.real_guns", "Found guns for Jason and Lucia"), {Operation::ToggleRealGuns})
+            .Tag(onOff(view.realGuns), onTag(view.realGuns))
+            .Hint(tr("menu.real_guns.hint", "On: a found gun REPLACES the guns they own, in your saved game too. Back it up first"));
         if (view.hasClones) {
             Button(rules, tr("menu.weapons.copy_all", "Copy Player 1 weapons to all players"), {Operation::CopyWeaponsToAll})
                 .Hint(tr("menu.weapons.copy_all_hint2", "Every player gets the weapons Player 1 carries"));

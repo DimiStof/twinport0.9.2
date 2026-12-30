@@ -55,6 +55,93 @@ pub fn fence_wait(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The title's sound reads the scene camera's position here (`TwinPort`'s trace of 1.0.0: the one
+/// reader of the getter on the sound's thread). In a split that camera goes from one player to the
+/// other at each frame.
+const LISTENER_CALL: usize = 0x10D_FC72;
+const LISTENER_CALL_BYTES: [u8; 5] = [0xE8, 0x49, 0x3B, 0xDE, 0x03];
+const SCENE_POSITION: usize = 0x4EC_37C0;
+static SCENE_POSITION_AT: AtomicUsize = AtomicUsize::new(0);
+/// The mode, and the six coordinates as bits; a reader may see parts of two ticks, a few centimetres.
+static LISTENER_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static LISTENER_AT: [std::sync::atomic::AtomicU32; 6] = [const { std::sync::atomic::AtomicU32::new(0) }; 6];
+
+pub fn set_listener(mode: u32, positions: Option<[f32; 6]>) {
+    let sound = positions.filter(|at| at.iter().all(|n| n.is_finite()));
+    if let Some(at) = sound {
+        for (to, n) in LISTENER_AT.iter().zip(at) {
+            to.store(n.to_bits(), Ordering::Relaxed);
+        }
+    }
+    LISTENER_MODE.store(if sound.is_some() && mode <= 2 { mode } else { 0 }, Ordering::Release);
+}
+
+/// The position the sound is heard from: the player's of `mode`. The title's own stays when it is
+/// neither player's camera (a scene of the story, a camera of the game).
+fn listener_position(mode: u32, own: [f32; 3], at: [f32; 6]) -> Option<[f32; 3]> {
+    let players = [[at[0], at[1], at[2]], [at[3], at[4], at[5]]];
+    let near = |p: &[f32; 3]| p.iter().zip(own).map(|(a, b)| (a - b) * (a - b)).sum::<f32>() < 36.0;
+    if !players.iter().any(near) {
+        return None;
+    }
+    players.get(usize::try_from(mode).ok()?.checked_sub(1)?).copied()
+}
+
+/// # Safety
+/// The title's call, with room for its position (three floats at least).
+unsafe extern "system" fn scene_position(out: *mut f32) {
+    // SAFETY: the getter's address in this build's image, set before the title ran.
+    unsafe {
+        let read: unsafe extern "system" fn(*mut f32) = std::mem::transmute(SCENE_POSITION_AT.load(Ordering::Relaxed));
+        read(out);
+    }
+    let mode = LISTENER_MODE.load(Ordering::Acquire);
+    if mode == 0 || out.is_null() {
+        return;
+    }
+    // SAFETY: by contract, and just written.
+    let own = unsafe { out.cast::<[f32; 3]>().read_unaligned() };
+    let at = std::array::from_fn(|i| f32::from_bits(LISTENER_AT[i].load(Ordering::Relaxed)));
+    if let Some(position) = listener_position(mode, own, at) {
+        // SAFETY: as above.
+        unsafe { out.cast::<[f32; 3]>().write_unaligned(position) };
+    }
+}
+
+/// Co-op: the sound can be heard from the player chosen in the menu (`vodka_coop_listener`).
+/// `TWINPORT_LISTENER=0` leaves the title's.
+pub fn listener(blake3_hex: &str, base: usize) {
+    if blake3_hex != WATCHDOG_BUILD
+        || std::env::var("TWINPORT_LISTENER").as_deref() == Ok("0")
+        || !crate::scripthook_host::asked().unwrap_or(false)
+    {
+        return;
+    }
+    SCENE_POSITION_AT.store(base + SCENE_POSITION, Ordering::Relaxed);
+    // SAFETY: this exact image, before the title runs; the call's bytes are compared first, and the
+    // hook has the getter's signature.
+    match unsafe {
+        larp_loader::call_site(base + LISTENER_CALL, &LISTENER_CALL_BYTES, scene_position as *const () as usize)
+    } {
+        Ok(()) => tracing::info!("TwinPort: the sound can follow either player"),
+        Err(error) => tracing::warn!(%error, "TwinPort: the sound stays with the title's camera"),
+    }
+}
+
+#[cfg(test)]
+mod listener_tests {
+    use super::listener_position;
+
+    #[test]
+    fn the_sound_follows_the_player_chosen_but_not_out_of_a_scene() {
+        let at = [0.0, 0.0, 0.0, 50.0, 0.0, 0.0];
+        assert_eq!(listener_position(1, [50.0, 1.0, 0.0], at), Some([0.0; 3]));
+        assert_eq!(listener_position(2, [1.0, 0.0, 0.0], at), Some([50.0, 0.0, 0.0]));
+        assert_eq!(listener_position(2, [900.0, 0.0, 0.0], at), None);
+        assert_eq!(listener_position(0, [0.0; 3], at), None);
+    }
+}
+
 const WATCHDOG_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 mod watchdog_table;
