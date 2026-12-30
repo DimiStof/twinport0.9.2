@@ -22,7 +22,7 @@ struct Weapon {
     std::uint32_t hash;
     const char* name;
     Kind kind;
-    std::uint32_t loadout;  // a loadout of the scripts seen to bring it, 0 none
+    std::uint32_t loadout;  // a loadout of the scripts seen, or named, to bring it (what comes is checked), 0 none
 };
 
 // WEAPONSPEC_* names of nativedb/db/1794606036/names/weapons.tsv.
@@ -36,8 +36,8 @@ inline constexpr Weapon kWeapons[] = {
     {0xA0F6D6A7u, "Nipper .38", Kind::Pistol, 0},
     {0x9FCAD864u, "Schlamm DRX", Kind::Pistol, 0},
     {0x63900E61u, "Mustang .357", Kind::Pistol, 0xA0C88F2Du},
-    {0xB0942FB7u, "Hawk & Little .38", Kind::Pistol, 0},
-    {0x40C2BFB8u, "Wortham WCR1", Kind::Pistol, 0},
+    {0xB0942FB7u, "Hawk & Little .38", Kind::Pistol, 0xA87C1F7Fu},
+    {0x40C2BFB8u, "Wortham WCR1", Kind::Pistol, 0x4BD78A34u},
     {0xA96D4140u, "Scorpio Akulus", Kind::Pistol, 0},
     {0x796A1F2Au, "Hawk & Little Morgan", Kind::Pistol, 0},
     {0x9B877501u, "Vom Feuer VF5", Kind::Smg, 0xC0F8999Au},
@@ -46,11 +46,11 @@ inline constexpr Weapon kWeapons[] = {
     {0x42A2194Au, "Schlamm DW-9", Kind::Smg, 0},
     {0x5EA6E528u, "BZI Vatra", Kind::Smg, 0},
     {0x817F229Bu, "Zhang Wu Type 9", Kind::Smg, 0},
-    {0x241C85A2u, "Wortham W-10", Kind::Smg, 0},
-    {0x3B209582u, "Deever Tech DSG", Kind::Smg, 0},
+    {0x241C85A2u, "Wortham W-10", Kind::Smg, 0xD8EB8674u},
+    {0x3B209582u, "Deever Tech DSG", Kind::Smg, 0x6484B32Eu},
     {0x298D4E30u, "Duke 556", Kind::Rifle, 0x0541F4BDu},
     {0x5DD5E66Du, "Kozlov KZ-59", Kind::Rifle, 0xB3D00361u},
-    {0x01B42DD9u, "Kozlov Hind", Kind::Rifle, 0},
+    {0x01B42DD9u, "Kozlov Hind", Kind::Rifle, 0x30508893u},
     {0xD20C3144u, "AdB FRA", Kind::Rifle, 0},
     {0x1CDD313Eu, "Hillinger Heathen", Kind::Rifle, 0},
     {0xB371B958u, "Vom Feuer VF-G1", Kind::Rifle, 0},
@@ -63,30 +63,30 @@ inline constexpr Weapon kWeapons[] = {
     {0xF6F083A9u, "Fairview FF-50", Kind::Sniper, 0},
     {0x3DB03763u, "Shrewsbury SM-69", Kind::Sniper, 0},
     {0xC4E9D4EDu, "Shrewsbury SMS-01", Kind::Sniper, 0},
-    {0x2F824957u, "Fairview FF-SR", Kind::Sniper, 0},
+    {0x2F824957u, "Fairview FF-SR", Kind::Sniper, 0x4995C90Bu},
     {0xD1882243u, "AdB M350", Kind::Heavy, 0x2D58B65Eu},
     {0xF2FB85F4u, "Goodwin LMG 6", Kind::Heavy, 0},
     {0x9A605B86u, "Hillinger Boomer", Kind::Heavy, 0},
     {0x7115D13Au, "Deever Tech GLR40", Kind::Heavy, 0},
-    {0x1FEF3CBDu, "Hauners H-AT", Kind::Heavy, 0},
+    {0x1FEF3CBDu, "Hauners H-AT", Kind::Heavy, 0x232CF73Fu},
     {0xF238661Cu, "Moreland 850", Kind::Shotgun, 0x652D94E1u},
     {0x73C0E6BDu, "Gorse 425", Kind::Shotgun, 0},
     {0xA4C51AAEu, "Girardi Super400", Kind::Shotgun, 0x301C9F50u},
     {0x62315124u, "Kozlov KVGA-12", Kind::Shotgun, 0},
     {0x8A47693Cu, "Goodwin Comshot 12", Kind::Shotgun, 0},
-    {0x6EE185ACu, "Longshot", Kind::Shotgun, 0},
+    {0x6EE185ACu, "Longshot", Kind::Shotgun, 0x3A813518u},
     {0xDD26FA33u, "Shortstraw", Kind::Shotgun, 0},
     {0x3A7F4DE1u, "Shrewsbury Drifter", Kind::Shotgun, 0},
     {0xF6A49C8Cu, "Shrewsbury Hobo", Kind::Shotgun, 0},
     {0x2E40179Cu, "Girardi AZ1200", Kind::Shotgun, 0},
     {0x218CBD7Du, "Girardi Verro", Kind::Shotgun, 0},
     {0xED6E6008u, "Machete", Kind::Melee, 0x859497C4u},
-    {0x29E48687u, "Baseball Bat", Kind::Melee, 0},
+    {0x29E48687u, "Baseball Bat", Kind::Melee, 0xB8E29F0Eu},
     {0xA856495Au, "Aluminum Bat", Kind::Melee, 0},
     {0xD5B28DE0u, "Cleaver", Kind::Melee, 0},
     {0xF59F9D17u, "Claw Hammer", Kind::Melee, 0},
     {0x4969611Cu, "Combat Knife", Kind::Melee, 0},
-    {0x6B992EEEu, "Hunting Knife", Kind::Melee, 0},
+    {0x6B992EEEu, "Hunting Knife", Kind::Melee, 0x87628C8Eu},
     {0x3DEF9F33u, "Switchblade", Kind::Melee, 0},
     {0xE9578D10u, "Brass Knuckles", Kind::Melee, 0},
     {0x25DCBACCu, "Pool Cue", Kind::Melee, 0},
@@ -103,9 +103,8 @@ inline const Weapon* find(std::uint32_t hash) {
 inline const Weapon* bringable(std::uint32_t hash) {
     const Weapon* w = find(hash);
     if (!w || w->loadout) return w;
-    const Kind kind = w->kind == Kind::Sniper ? Kind::Rifle : w->kind;
     for (const auto& other : kWeapons)
-        if (other.kind == kind && other.loadout) return &other;
+        if (other.kind == w->kind && other.loadout) return &other;
     return nullptr;
 }
 

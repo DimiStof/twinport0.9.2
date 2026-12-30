@@ -278,6 +278,16 @@ inline void append_ammo(DrawList& out, coop_inventory::Kind kind, const std::str
 }
 
 // A few words at the left of the picture, as the game tells what was picked up.
+// What the interaction button does here, at the bottom right as the game's own: the words, then the button.
+inline void append_prompt(DrawList& out, const std::string& button, const std::string& text, float w, float h) {
+    const float right = w - 0.030f, y = h - 0.095f, key = 0.0235f;
+    const float width = shvi::ui::TextWidth(text, 0.36f, font::Bold, shvi::ui::Style{});
+    out.push_back({DrawCmd::Rect, right - key - width - 0.024f, y, width + key + 0.030f, 0.046f, {8, 8, 14, 170}, {}});
+    out.push_back({DrawCmd::Rect, right - key, y + 0.004f, key, 0.038f, {240, 240, 245, 255}, {}});
+    out.push_back({DrawCmd::Text, right - 0.5f * key, y + 0.010f, 0, 0, {15, 15, 20, 255}, button, 0.36f, font::Bold, Align::Center});
+    out.push_back({DrawCmd::Text, right - key - 0.010f, y + 0.010f, 0, 0, kWhite, text, 0.36f, font::Bold, Align::Right});
+}
+
 inline void append_notice(DrawList& out, const std::string& text, float h, float fade) {
     const auto alpha = static_cast<std::uint8_t>(std::clamp(fade, 0.0f, 1.0f) * 200.0f);
     const float width = shvi::ui::TextWidth(text, 0.32f, font::Bold, shvi::ui::Style{}) + 0.024f;
