@@ -1,0 +1,17 @@
+nvEncodeAPI.h · provenance (téléchargé le 15/12/2026 avec l'autorisation de l'utilisateur)
+
+Dépôt officiel : https://github.com/FFmpeg/nv-codec-headers
+Tag        : n12.2.72.0
+Commit     : c69278340ab1d5559c7d7bf0edf615dc33ddbba7
+Fichiers   : include/ffnvcodec/nvEncodeAPI.h (298 014 octets), README (208 octets)
+SHA-256    : 4677a397e3ec5300a6b38bf49cba42bb63a922ab26f24bc63a05ed08857cba16  nvEncodeAPI.h
+             14b5d00bebb23975b3bdf251fa44641abcd1635284ccdaebeaffc0cfdb63d280  README
+Version API: NVENCAPI 12.2 (NVENCAPI_MAJOR_VERSION 12, NVENCAPI_MINOR_VERSION 2)
+Pilote min : Windows 551.76 (README). Pilote installé : 621.40 (RTX 5070 Ti, nvEncodeAPI64.dll 32.0.16.2140).
+Licence    : MIT, texte en tête du fichier, « Copyright (c) 2010-2024 NVIDIA Corporation ».
+
+Choix : la plus ancienne révision stable avec l'interface D3D12 (12.1+) et les correctifs de la 12.2,
+pour que l'hôte fonctionne avec le plus grand nombre de pilotes. Le runner demande la version 12.2 au
+démarrage et refuse proprement si NvEncodeAPIGetMaxSupportedVersion répond moins.
+Usage : copié tel quel (même SHA-256) dans _work/vodka-views/crates/larp-gpu/nvenc/ et compilé dans le
+runner Labs (R5) via twinport_nvenc.c. Il n'est livré dans aucun paquet ; le runner Labs ne l'est pas non plus.
