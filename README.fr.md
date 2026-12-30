@@ -4,17 +4,17 @@
 
 <h3 align="center">Jouez à GTA VI ensemble : sur un seul écran, ou avec un ami sur un autre PC.</h3>
 
-<p align="center"><b>Un seul PC fait tourner le jeu.</b> Mod coop gratuit et open source pour GTA VI sur <a href="https://github.com/skuza-oss/vodka">VODKA</a> 0.9.0.</p>
+<p align="center"><b>Un seul PC fait tourner le jeu.</b> Mod coop gratuit et open source pour GTA VI sur <a href="https://github.com/skuza-oss/vodka">VODKA</a> 0.9.2.</p>
 
 <p align="center">
-  <a href="https://github.com/tadikwa/twinport/releases/download/v1.0.0/TwinPort-1.0.0-win64.zip"><img src="assets/download.svg" alt="Télécharger TwinPort 1.0.0 (Windows x64, 65,7 Mo)" width="400"></a>
-  <a href="https://github.com/tadikwa/twinport/releases/download/v1.0.0/TwinPort-Remote-Client-0.9.0-win64.zip"><img src="assets/download-remote.svg" alt="Télécharger le client Remote pour l'ami qui rejoint (Windows x64, 52,5 Mo, sans le jeu)" width="400"></a><br>
-  <sub><a href="https://github.com/tadikwa/twinport/releases/tag/v1.0.0">1.0.0 : notes et SHA-256</a> · <a href="https://github.com/tadikwa/twinport/releases">Toutes les versions</a> · <a href="CHANGELOG.md">Historique (en anglais)</a></sub>
+  <a href="https://github.com/tadikwa/twinport/releases/download/v1.1.0/TwinPort-1.1.0-win64.zip"><img src="assets/download.svg" alt="Télécharger TwinPort 1.1.0 (Windows x64, 65,7 Mo)" width="400"></a>
+  <a href="https://github.com/tadikwa/twinport/releases/download/v1.1.0/TwinPort-Remote-Client-0.9.2-win64.zip"><img src="assets/download-remote.svg" alt="Télécharger le client Remote pour l'ami qui rejoint (Windows x64, 52,5 Mo, sans le jeu)" width="400"></a><br>
+  <sub><a href="https://github.com/tadikwa/twinport/releases/tag/v1.1.0">1.1.0 : notes et SHA-256</a> · <a href="https://github.com/tadikwa/twinport/releases">Toutes les versions</a> · <a href="CHANGELOG.md">Historique (en anglais)</a></sub>
 </p>
 
 <p align="center"><a href="#jouer-à-distance-remote">Remote</a> · <a href="#modes">Modes</a> · <a href="#fonctionnalités">Fonctionnalités</a> · <a href="#installer">Installer</a> · <a href="#jouer">Jouer</a> · <a href="#limites-connues">Limites connues</a> · <a href="#feuille-de-route">Feuille de route</a> · <a href="#crédits-et-licences">Crédits</a></p>
 
-> **TwinPort 1.0.0 est la première version stable. Elle fonctionne uniquement avec VODKA 0.9.0** : mettez d'abord VODKA à jour, la 0.8.1 et les versions plus anciennes sont refusées. Remote et l'écran partagé gauche/droite restent expérimentaux, et certains points ne sont pas encore vérifiés : tout est dans les [limites connues](#limites-connues).
+> **TwinPort 1.1.0 fonctionne uniquement avec VODKA 0.9.2** : mettez d'abord VODKA à jour, la 0.8.1 et les versions plus anciennes sont refusées. Remote et l'écran partagé gauche/droite restent expérimentaux, et certains points ne sont pas encore vérifiés : tout est dans les [limites connues](#limites-connues).
 
 ## TwinPort 1.0 en bref
 
@@ -29,7 +29,7 @@
 
 **Nouveau depuis la 1.0.0 RC 2**
 
-- **VODKA 0.9.0** : le jeu en coopération est construit sur la nouvelle VODKA. Sa régularité d'images (Smooth frame pacing) et son image Ray Reconstruction maintenue sont laissées de côté quand deux vues sont dessinées, car elles sont faites pour une seule vue.
+- **VODKA 0.9.2** : le jeu en coopération est construit sur la nouvelle VODKA. Sa régularité d'images (Smooth frame pacing) et son image Ray Reconstruction maintenue sont laissées de côté quand deux vues sont dessinées, car elles sont faites pour une seule vue.
 - **Joueurs plus stables** : la caméra partagée ne tourne plus toute seule, la vue du joueur 2 garde sa direction après avoir été à terre, et un joueur qui pousse le stick sans avancer retrouve une marche normale au bout d'une seconde environ.
 - **Un premier Jouer qui marche** : quand VODKA le refuse parce qu'il vérifie le pilote NVIDIA, TwinPort attend et le relance tout seul.
 
@@ -39,7 +39,7 @@ Tout le détail, corrections comprises : [historique (en anglais)](CHANGELOG.md)
 
 ## Jouer à distance (Remote)
 
-**Un seul jeu, deux PC.** Vous lancez GTA VI. Votre ami rejoint la partie en joueur 2 depuis son PC, avec **sa propre vue en plein écran, le son du jeu et sa propre manette**, vibrations comprises. Il n'a besoin ni de GTA VI, ni de VODKA, ni de TwinPort : seulement du petit [client Remote](https://github.com/tadikwa/twinport/releases/download/v1.0.0/TwinPort-Remote-Client-0.9.0-win64.zip), sans rien installer.
+**Un seul jeu, deux PC.** Vous lancez GTA VI. Votre ami rejoint la partie en joueur 2 depuis son PC, avec **sa propre vue en plein écran, le son du jeu et sa propre manette**, vibrations comprises. Il n'a besoin ni de GTA VI, ni de VODKA, ni de TwinPort : seulement du petit [client Remote](https://github.com/tadikwa/twinport/releases/download/v1.1.0/TwinPort-Remote-Client-0.9.2-win64.zip), sans rien installer.
 
 | Sur votre PC : choisissez Remote, copiez l'invitation | Sur le PC de votre ami : la partie apparaît toute seule |
 |--|--|
@@ -86,15 +86,15 @@ Tout le détail, corrections comprises : [historique (en anglais)](CHANGELOG.md)
 
 ## Installer
 
-Il faut GTA VI qui tourne sur **VODKA 0.9.0**, Windows 10 ou 11 (64 bits) et une manette par joueur.
+Il faut GTA VI qui tourne sur **VODKA 0.9.2**, Windows 10 ou 11 (64 bits) et une manette par joueur.
 
-1. Téléchargez [TwinPort](https://github.com/tadikwa/twinport/releases/download/v1.0.0/TwinPort-1.0.0-win64.zip) et extrayez son dossier `TwinPort` à côté de `vodka.exe`.
+1. Téléchargez [TwinPort](https://github.com/tadikwa/twinport/releases/download/v1.1.0/TwinPort-1.1.0-win64.zip) et extrayez son dossier `TwinPort` à côté de `vodka.exe`.
 2. Ouvrez `TwinPort\TwinPort.exe` et choisissez un mode. Remote est dans **Options**.
 3. Cliquez sur **Jouer**, puis sur **Jouer** dans VODKA. Avec **Options > Jouer lance directement le jeu**, le jeu démarre sans la fenêtre de VODKA.
 
 TwinPort n'est pas signé : si SmartScreen s'affiche, cliquez sur **Informations complémentaires**, puis **Exécuter quand même**.
 
-**Mettre à jour :** à partir de la 1.0, TwinPort propose lui-même chaque nouvelle version (en bas à gauche, ou **Outils**), uniquement depuis sa release GitHub. Passez d'abord VODKA en 0.9.0 (les versions plus anciennes sont refusées). Depuis la 1.0.0 RC 1 (son gestionnaire de mises à jour a des défauts connus), la 0.9.2 ou une version plus ancienne (sans gestionnaire), à la main une fois : fermez TwinPort et VODKA, puis extrayez le nouveau dossier `TwinPort` par-dessus l'ancien. Recochez **Charger les mods externes** si vous l'utilisiez. Pour couper la vérification quotidienne, écrivez `off` dans `TwinPort\update-check.txt`.
+**Mettre à jour :** à partir de la 1.0, TwinPort propose lui-même chaque nouvelle version (en bas à gauche, ou **Outils**), uniquement depuis sa release GitHub. Passez d'abord VODKA en 0.9.2 (les versions plus anciennes sont refusées). Depuis la 1.0.0 RC 1 (son gestionnaire de mises à jour a des défauts connus), la 0.9.2 ou une version plus ancienne (sans gestionnaire), à la main une fois : fermez TwinPort et VODKA, puis extrayez le nouveau dossier `TwinPort` par-dessus l'ancien. Recochez **Charger les mods externes** si vous l'utilisiez. Pour couper la vérification quotidienne, écrivez `off` dans `TwinPort\update-check.txt`.
 
 ### Steam et TV
 
@@ -130,22 +130,22 @@ Un problème ? Outils > **Messages et erreurs**, **Ouvrir le journal TwinPort** 
 
 ## Limites connues
 
-- **VODKA 0.9.0 uniquement**, avec la version du jeu qu'elle fait tourner. VODKA 0.8.1 et les versions plus anciennes sont refusées ; une VODKA plus récente demande un nouveau TwinPort.
+- **VODKA 0.9.2 uniquement**, avec la version du jeu qu'elle fait tourner. VODKA 0.8.1 et les versions plus anciennes sont refusées ; une VODKA plus récente demande un nouveau TwinPort.
 - **Mises à jour** : n'utilisez pas le gestionnaire de mises à jour intégré **de la 1.0.0 RC 1** : si un fichier est verrouillé ou si la mise à jour est coupée, la sauvegarde de la version précédente ou un fichier que vous avez modifié peut être perdu. Installez cette version à la main ; le gestionnaire de la RC 2 et des suivantes est corrigé, et son bouton a été essayé sur la vraie mise à jour de la RC 2 vers la 1.0.0.
 - **Mode TV** : le menu n'écoute les manettes que lorsqu'il est au premier plan. S'il ne réagit pas, mettez-le une fois au premier plan (Alt+Tab ou un clic). `--tv` envoyé à une fenêtre TwinPort classique déjà ouverte met seulement cette fenêtre au premier plan.
 - **Remote** : expérimental, même réseau local seulement, un seul joueur distant. [Détails (en anglais)](docs/REMOTE.md#current-limits).
-- **Vitesse** : l'écran partagé et Remote dessinent le monde deux fois. Voir le tableau plus haut. Dans un lieu nouveau, le jeu peut se figer environ une seconde, le temps que VODKA 0.9.0 prépare ses shaders ; cela ne revient pas la fois suivante.
+- **Vitesse** : l'écran partagé et Remote dessinent le monde deux fois. Voir le tableau plus haut. Dans un lieu nouveau, le jeu peut se figer environ une seconde, le temps que VODKA 0.9.2 prépare ses shaders ; cela ne revient pas la fois suivante.
 - **Mémoire vidéo** : environ 11,5 Go pour le jeu en écran partagé sur le PC de test, dans la même scène, plus ce que prend Windows.
 - **Son en écran partagé** : la gauche et la droite suivent la caméra du joueur 2, donc le joueur 1 peut entendre un son du mauvais côté. Le client Remote joue le même son que l'hôte.
 - **Image** : les nuits sont plus sombres qu'avec VODKA 0.8.1, surtout dans les ombres ; VODKA seule montre la même chose. En Solo et en caméra partagée, son Smooth frame pacing affiche moins d'images, mais régulières ; il se coupe dans les réglages de VODKA (F10).
 - **Image en écran partagé** : le décor peut encore scintiller un peu, et des passants proches peuvent passer en version simplifiée. Certaines indications du jeu s'affichent dans la moitié du joueur 2. La génération d'images (Frame Generation) est coupée tant que l'écran est partagé ; en caméra partagée, elle marche avec FSR et XeSS, pas avec DLSS en coopération. En haut/bas sur un écran plus large que 16:9, les étiquettes des autres joueurs peuvent être un peu décalées.
 - **Démarrage** : VODKA s'arrête parfois quelques secondes après Jouer avec `0x80000003`, en Solo aussi. Cliquez de nouveau sur **Jouer**. Juste après l'ouverture de sa fenêtre, VODKA peut répondre que l'installation est déjà utilisée, le temps de vérifier les réglages du pilote NVIDIA : TwinPort attend la fin de cette vérification et relance **Jouer** tout seul, une seule fois.
-- **Rain Fix de VODKA 0.9.0** : cette option de VODKA, active par défaut, reprend votre partie sur une vue fixe. Le joueur 1 touche un stick pour prendre la main ; les autres joueurs appuient ensuite sur START.
+- **Rain Fix de VODKA 0.9.2** : cette option de VODKA, active par défaut, reprend votre partie sur une vue fixe. Le joueur 1 touche un stick pour prendre la main ; les autres joueurs appuient ensuite sur START.
 - **Manettes** : les Switch Pro et 8BitDo passent par SDL seulement si le jeu est lancé par le bouton Jouer de TwinPort, et n'ont été essayées qu'avec des manettes virtuelles. Les anciennes manettes DirectInput ne marchent pas encore en Coop. Une manette branchée pendant la partie apparaît dans TwinPort après la partie. La DualShock 4 n'a été essayée qu'avec des manettes virtuelles ; la DualSense n'a pas été essayée. Remote demande une manette Xbox (XInput).
 - **Caméra partagée** : quand le joueur 1 vise, la vue ne suit que lui.
 - **Joueurs 2 à 4** : leur saut ne décolle pas vraiment du sol, et ils n'apparaissent pas sur la carte.
 - **Signalés, jamais reproduits sur le PC de test** : la caméra du joueur 2 qui tourne seule en écran partagé, et le déplacement après avoir rejoint la partie dans un bâtiment. Si vous les voyez, `shvi.log` et une courte vidéo aident beaucoup.
-- **Autres mods** : Kérosène (**Charger les mods externes**) n'est pas encore vérifié sur VODKA 0.9.0. Laissez Frame Warp de VODKA coupé. Parsec n'est pas essayé.
+- **Autres mods** : Kérosène (**Charger les mods externes**) n'est pas encore vérifié sur VODKA 0.9.2. Laissez Frame Warp de VODKA coupé. Parsec n'est pas essayé.
 
 <details><summary><b>Ce qui a été essayé, et comment</b></summary>
 
@@ -153,8 +153,8 @@ Un problème ? Outils > **Messages et erreurs**, **Ouvrir le journal TwinPort** 
 
 | | |
 |--|--|
-| 1.0.0 depuis son ZIP publié, sur VODKA 0.9.0 : premier démarrage, écran partagé (les deux dispositions), quatre joueurs, caméra partagée, Solo, conduite, jeu direct, mode TV, Remote sur un même PC | Automatique |
-| Vitesse de l'écran partagé sur VODKA 0.9.0 | Automatique, sur les mêmes fichiers de jeu que la 1.0.0 : 1 à 4 % de moins que la RC 2, à l'arrêt et en marchant, avec et sans ray tracing, en DLSS Quality et Performance ; FSR et XeSS se chargent et gardent la même vitesse. Carte NVIDIA seulement |
+| 1.0.0 depuis son ZIP publié, sur VODKA 0.9.2 : premier démarrage, écran partagé (les deux dispositions), quatre joueurs, caméra partagée, Solo, conduite, jeu direct, mode TV, Remote sur un même PC | Automatique |
+| Vitesse de l'écran partagé sur VODKA 0.9.2 | Automatique, sur les mêmes fichiers de jeu que la 1.0.0 : 1 à 4 % de moins que la RC 2, à l'arrêt et en marchant, avec et sans ray tracing, en DLSS Quality et Performance ; FSR et XeSS se chargent et gardent la même vitesse. Carte NVIDIA seulement |
 | Lanceur 1.0 : jeu direct, mode TV, Steam Big Picture avec `--play` et `--tv` | Automatique, avec une manette virtuelle |
 | Mises à jour | Tests hors jeu (téléchargements faussés, chemins dangereux, coupure simulée à chaque étape, nettoyage en échec, retour arrière) et le passage du ZIP publié de la RC 2 à la 1.0.0, puis retour, fichiers du joueur conservés. La vraie mise à jour depuis GitHub, de la RC 2 à la 1.0.0, avec le bouton de TwinPort, puis le retour arrière : tous les fichiers sont justes, réglages conservés, sur un seul PC et sans lancer le jeu entre les deux |
 | FSR et XeSS en coopération, RC 2 | Automatique, en jeu : écran partagé et caméra partagée, avec et sans génération d'images, carte NVIDIA seulement. **Pas essayé sur AMD ou Intel** |

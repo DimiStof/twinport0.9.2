@@ -4,17 +4,17 @@
 
 <h3 align="center">Play GTA VI together: on one screen, or with a friend on another PC.</h3>
 
-<p align="center"><b>Only one PC runs the game.</b> Free, open-source co-op mod for GTA VI on <a href="https://github.com/skuza-oss/vodka">VODKA</a> 0.9.0.</p>
+<p align="center"><b>Only one PC runs the game.</b> Free, open-source co-op mod for GTA VI on <a href="https://github.com/skuza-oss/vodka">VODKA</a> 0.9.2.</p>
 
 <p align="center">
-  <a href="https://github.com/tadikwa/twinport/releases/download/v1.0.0/TwinPort-1.0.0-win64.zip"><img src="assets/download.svg" alt="Download TwinPort 1.0.0 (Windows x64, 65.7 MB)" width="400"></a>
-  <a href="https://github.com/tadikwa/twinport/releases/download/v1.0.0/TwinPort-Remote-Client-0.9.0-win64.zip"><img src="assets/download-remote.svg" alt="Download the Remote client for the friend who joins (Windows x64, 52.5 MB, no game needed)" width="400"></a><br>
-  <sub><a href="https://github.com/tadikwa/twinport/releases/tag/v1.0.0">1.0.0: notes and SHA-256</a> · <a href="https://github.com/tadikwa/twinport/releases">All releases</a> · <a href="CHANGELOG.md">Changelog</a></sub>
+  <a href="https://github.com/tadikwa/twinport/releases/download/v1.1.0/TwinPort-1.1.0-win64.zip"><img src="assets/download.svg" alt="Download TwinPort 1.1.0 (Windows x64, 65.7 MB)" width="400"></a>
+  <a href="https://github.com/tadikwa/twinport/releases/download/v1.1.0/TwinPort-Remote-Client-0.9.2-win64.zip"><img src="assets/download-remote.svg" alt="Download the Remote client for the friend who joins (Windows x64, 52.5 MB, no game needed)" width="400"></a><br>
+  <sub><a href="https://github.com/tadikwa/twinport/releases/tag/v1.1.0">1.1.0: notes and SHA-256</a> · <a href="https://github.com/tadikwa/twinport/releases">All releases</a> · <a href="CHANGELOG.md">Changelog</a></sub>
 </p>
 
 <p align="center"><a href="#remote-play">Remote Play</a> · <a href="#modes">Modes</a> · <a href="#features">Features</a> · <a href="#install">Install</a> · <a href="#how-to-play">How to play</a> · <a href="#known-limitations">Known limitations</a> · <a href="#roadmap">Roadmap</a> · <a href="#credits-and-licences">Credits</a></p>
 
-> **TwinPort 1.0.0 is the first stable version. It works with VODKA 0.9.0 only**: update VODKA first, 0.8.1 and older are refused. Remote Play and the left/right split are still experimental, and some points are not verified yet: they are all listed under [Known limitations](#known-limitations).
+> **TwinPort 1.0.0 is the first stable version. It works with VODKA 0.9.2 only**: update VODKA first, 0.8.1 and older are refused. Remote Play and the left/right split are still experimental, and some points are not verified yet: they are all listed under [Known limitations](#known-limitations).
 
 ## TwinPort 1.0 at a glance
 
@@ -29,7 +29,7 @@
 
 **New since 1.0.0 RC 2**
 
-- **VODKA 0.9.0**: the co-op game is built on the new VODKA. Its Smooth frame pacing and held Ray Reconstruction picture are left out while two views are drawn, because they are made for one view.
+- **VODKA 0.9.2**: the co-op game is built on the new VODKA. Its Smooth frame pacing and held Ray Reconstruction picture are left out while two views are drawn, because they are made for one view.
 - **Steadier players**: the shared camera no longer turns by itself, player 2's view keeps its direction after being downed, and a player who pushes the stick without moving gets a fresh walk after about a second.
 - **A first Play that works**: when VODKA refuses it while checking the NVIDIA driver, TwinPort waits and sends it again by itself.
 
@@ -39,7 +39,7 @@ Everything, fixes included: [changelog](CHANGELOG.md).
 
 ## Remote Play
 
-**One game, two PCs.** You run GTA VI. Your friend joins as player 2 from their own PC, with **their own full-screen view, the game's sound and their own controller**, vibration included. They need no GTA VI, no VODKA and no TwinPort: only the small [Remote client](https://github.com/tadikwa/twinport/releases/download/v1.0.0/TwinPort-Remote-Client-0.9.0-win64.zip), with nothing to install.
+**One game, two PCs.** You run GTA VI. Your friend joins as player 2 from their own PC, with **their own full-screen view, the game's sound and their own controller**, vibration included. They need no GTA VI, no VODKA and no TwinPort: only the small [Remote client](https://github.com/tadikwa/twinport/releases/download/v1.1.0/TwinPort-Remote-Client-0.9.2-win64.zip), with nothing to install.
 
 | On your PC: choose Remote, copy the invitation | On your friend's PC: the game appears by itself |
 |--|--|
@@ -86,15 +86,15 @@ Everything, fixes included: [changelog](CHANGELOG.md).
 
 ## Install
 
-You need GTA VI running on **VODKA 0.9.0**, Windows 10 or 11 (64-bit) and one controller per player.
+You need GTA VI running on **VODKA 0.9.2**, Windows 10 or 11 (64-bit) and one controller per player.
 
-1. Download [TwinPort](https://github.com/tadikwa/twinport/releases/download/v1.0.0/TwinPort-1.0.0-win64.zip) and extract its `TwinPort` folder next to `vodka.exe`.
+1. Download [TwinPort](https://github.com/tadikwa/twinport/releases/download/v1.1.0/TwinPort-1.1.0-win64.zip) and extract its `TwinPort` folder next to `vodka.exe`.
 2. Open `TwinPort\TwinPort.exe` and choose a mode. Remote is in **Options**.
 3. Click **Play**, then **Play** in VODKA. With **Options > Play starts the game directly**, the game starts without the VODKA window.
 
 TwinPort is not code-signed: if SmartScreen warns, click **More info**, then **Run anyway**.
 
-**Update:** from 1.0 on, TwinPort offers each new release itself (bottom left, or **Tools**), from its GitHub release only. Update VODKA to 0.9.0 first (older versions are refused). From 1.0.0 RC 1 (its updater has known defects), 0.9.2 or older (no updater), by hand once: close TwinPort and VODKA, then extract the new `TwinPort` folder over the old one. Tick **Load external mods** again if you used it. To stop the daily check, write `off` in `TwinPort\update-check.txt`.
+**Update:** from 1.0 on, TwinPort offers each new release itself (bottom left, or **Tools**), from its GitHub release only. Update VODKA to 0.9.2 first (older versions are refused). From 1.0.0 RC 1 (its updater has known defects), 0.9.2 or older (no updater), by hand once: close TwinPort and VODKA, then extract the new `TwinPort` folder over the old one. Tick **Load external mods** again if you used it. To stop the daily check, write `off` in `TwinPort\update-check.txt`.
 
 ### Steam and TV
 
@@ -130,22 +130,22 @@ Something wrong? Tools > **Messages and errors**, **Open TwinPort log** and **Co
 
 ## Known limitations
 
-- **VODKA 0.9.0 only**, with the game build it runs. VODKA 0.8.1 and older are refused; a newer VODKA needs a new TwinPort.
+- **VODKA 0.9.2 only**, with the game build it runs. VODKA 0.8.1 and older are refused; a newer VODKA needs a new TwinPort.
 - **Updates**: do not use the built-in updater **of 1.0.0 RC 1**: if a file is locked or the update is cut, the previous-version backup or a file you changed can be lost. Install this version by hand; the updater of RC 2 and later is fixed, and its button was tried on the real update from RC 2 to 1.0.0.
 - **TV mode**: the menu listens to controllers only while it is in front. If it does not react, bring it to the front once (Alt+Tab or a click). `--tv` sent to a classic TwinPort window that is already open only brings that window to the front.
 - **Remote Play**: experimental, same local network only, one remote player. [Details](docs/REMOTE.md#current-limits).
-- **Speed**: split screen and Remote draw the world twice. See the table above. In a new place, the game can freeze for about a second while VODKA 0.9.0 prepares its shaders; it does not come back the next time.
+- **Speed**: split screen and Remote draw the world twice. See the table above. In a new place, the game can freeze for about a second while VODKA 0.9.2 prepares its shaders; it does not come back the next time.
 - **Video memory**: about 11.5 GB for the game in split screen on the test PC, in the same scene, plus what Windows uses.
 - **Sound in split screen**: left and right follow player 2's camera, so player 1 can hear sounds from the wrong side. The Remote client plays the same sound as the host.
 - **Picture**: nights are darker than on VODKA 0.8.1, mostly in the shadows; VODKA alone shows the same. In Solo and shared camera, its Smooth frame pacing shows fewer but evenly spaced images; it can be turned off in VODKA's settings (F10).
 - **Picture in split screen**: some scenery flicker can remain, and nearby pedestrians can switch to simplified geometry. Some game prompts show in player 2's half. Frame Generation is off while the screen is split; in shared camera, FSR and XeSS have it, DLSS does not in co-op. In top and bottom on a screen wider than 16:9, other players' name tags can sit slightly off.
 - **Startup**: VODKA sometimes stops a few seconds after Play with `0x80000003`, in Solo too. Click **Play** again. Right after its window opens, VODKA can answer that the installation is already in use while it checks the NVIDIA driver settings: TwinPort waits for that check to end and sends **Play** again by itself, one time only.
-- **VODKA 0.9.0's Rain Fix**: this VODKA option, on by default, resumes your game on a fixed view. Player 1 touches a stick to take control; the other players then press START.
+- **VODKA 0.9.2's Rain Fix**: this VODKA option, on by default, resumes your game on a fixed view. Player 1 touches a stick to take control; the other players then press START.
 - **Controllers**: Switch Pro and 8BitDo are read through SDL only when the game is started by TwinPort's Play, and were tested with virtual controllers only. Older DirectInput pads do not work in Co-op yet. A controller plugged in while the game runs shows in TwinPort after the game. DualShock 4 was tested with virtual pads only; no DualSense was tested. Remote needs an Xbox (XInput) controller.
 - **Shared camera**: while player 1 aims, the view follows player 1 only.
 - **Players 2 to 4**: their jump does not really lift them off the ground yet, and they are not shown on the map.
 - **Reported, never reproduced on the test PC**: player 2's camera turning on its own in split screen, and moving after joining inside a building. If you see either, `shvi.log` and a short video help a lot.
-- **Other mods**: Kerosene (**Load external mods**) is not yet checked on VODKA 0.9.0. Leave VODKA's Frame Warp off. Parsec is not tested.
+- **Other mods**: Kerosene (**Load external mods**) is not yet checked on VODKA 0.9.2. Leave VODKA's Frame Warp off. Parsec is not tested.
 
 <details><summary><b>What was tested, and how</b></summary>
 
@@ -153,8 +153,8 @@ Something wrong? Tools > **Messages and errors**, **Open TwinPort log** and **Co
 
 | | |
 |--|--|
-| 1.0.0 from its release ZIP, on VODKA 0.9.0: first start, split screen (both layouts), four players, shared camera, Solo, driving, Direct Play, TV mode, Remote on one PC | Automated |
-| Split screen speed on VODKA 0.9.0 | Automated, on the same game files as 1.0.0: 1 to 4 % below RC 2, at rest and walking, with and without ray tracing, in DLSS Quality and Performance; FSR and XeSS load and keep the same speed. NVIDIA card only |
+| 1.0.0 from its release ZIP, on VODKA 0.9.2: first start, split screen (both layouts), four players, shared camera, Solo, driving, Direct Play, TV mode, Remote on one PC | Automated |
+| Split screen speed on VODKA 0.9.2 | Automated, on the same game files as 1.0.0: 1 to 4 % below RC 2, at rest and walking, with and without ray tracing, in DLSS Quality and Performance; FSR and XeSS load and keep the same speed. NVIDIA card only |
 | 1.0 launcher: Direct Play, TV mode, Steam Big Picture with `--play` and `--tv` | Automated, with a virtual controller |
 | Updates | Off-game tests (bad downloads, dangerous paths, a simulated cut at each step, cleanup failures, rollback) and the way from the published RC 2 ZIP to 1.0.0 and back, with player files kept. The real update from GitHub, RC 2 to 1.0.0, with TwinPort's own button, then the way back: every file right, settings kept, on one PC and without starting the game in between |
 | FSR and XeSS in co-op, RC 2 | Automated, in game: split screen and shared camera, with and without Frame Generation, NVIDIA card only. **Not tested on AMD or Intel** |

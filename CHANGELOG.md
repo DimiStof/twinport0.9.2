@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.0
+
+**VODKA 0.9.2 support.** VODKA 0.9.2 is the final VODKA release (discontinued 2026-12-24). This version updates TwinPort from VODKA 0.9.0 to 0.9.2.
+
+- Updated `vodka-coop.exe` to build from VODKA 0.9.2 (commit `330ec30`), build ID `1.1.0+vodka.0.9.2`.
+- Updated version gating: TwinPort now requires VODKA 0.9.2 (older versions are refused).
+- Inherits all VODKA 0.9.2 improvements: DualSense USB/Bluetooth support, split-wait FPS pacing, separate DLSS SR/RR presets, XeSS frame generation, mod profiles, button remapping, controller-only mode.
+- No breaking API changes from 0.9.0; the co-op patch applies to 0.9.2 without modification.
+
 ## 1.0.0
 
 **First stable version, for VODKA 0.9.0 only.** It is release candidate 3, which was never published, with its final version number: `TwinPort.exe` is rebuilt for that number only and the text file `README.txt` is updated. Every other file of the download is byte for byte the tested candidate. That is why `vodka-coop.exe` still gives `1.0.0-rc3+vodka.0.9.0` as its build ID in the logs.
