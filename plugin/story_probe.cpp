@@ -799,13 +799,32 @@ constexpr auto kPublishCoopView = shvi::sdk::EngineHash("VI_COOP_SCENE_CAMERA");
 // The line test of a camera against walls, asked on one tick and read on a later one: the game does it in its own
 // physics step. The immediate test (START_EXPENSIVE_SYNCHRONOUS_...) reads a null pointer inside the engine once in
 // a long while and freezes the game; a camera asks at every tick, aiming far less often.
+// A line test that faults inside the engine can leave it locked: the game then freezes for good, a few faults later
+// (seen on VODKA 0.9.2, five in a row as player 2 joined). After the first one no line is tested again in this run:
+// the cameras stop at no wall, and shots go where they are aimed.
+bool g_lineTestsOff = false;
+bool line_test_ok() {
+    const auto* api = shvi::api();
+    if (!SHVI_API_HAS(api, native_call_succeeded) || !api->native_call_succeeded || api->native_call_succeeded()) return true;
+    if (!g_lineTestsOff) api->log("story_probe: a line test faulted inside the game, none is made any more in this run");
+    g_lineTestsOff = true;
+    return false;
+}
+
 struct LineTest {
     std::int32_t handle = 0;
     void ask(Vec3 from, Vec3 to, Ref ignore, int options) {
-        if (!handle) handle = A::START_SHAPE_TEST_LOS_PROBE(from, to, -1, ignore, options);
+        if (handle || g_lineTestsOff || !finite(from) || !finite(to) || !valid(ignore) || !A::DOES_ENTITY_EXIST(ignore)) return;
+        handle = A::START_SHAPE_TEST_LOS_PROBE(from, to, -1, ignore, options);
+        if (!line_test_ok()) handle = 0;
     }
     // True when the answer is there; `wall` tells whether something other than a person is in the way, `at` where.
     bool read(bool& wall, Vec3& at) {
+        if (g_lineTestsOff) {
+            handle = 0;
+            wall = false;
+            return true;
+        }
         if (!handle) return false;
         // 16-byte cells as Kerosene reads them (status 1 = not yet, 2 = done; hit flag in the low byte)
         alignas(16) std::uint64_t hit[2] = {}, end[2] = {}, normal[2] = {}, entity[2] = {};
@@ -3060,7 +3079,12 @@ Ref find_assist_target(Ref self, Vec3 eye, float yaw, float cone, float maxRange
 
 // First solid thing between two points, or nothing (false).
 bool probe_line(Vec3 from, Vec3 to, Ref ignore, Vec3& at, Ref* what, int options, bool* completed) {
+    if (g_lineTestsOff) {
+        if (completed) *completed = true;
+        return false;
+    }
     const std::int32_t handle = A::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE(from, to, -1, ignore, options);
+    if (!line_test_ok()) return false;
     const auto* api = shvi::api();
     if (completed) {
         *completed = false;
@@ -5772,6 +5796,36 @@ void run(void*) {
             }
         }
 
+        // The other protagonist's own ped, asked in the two ways the game has: whoever is not player 1.
+        const auto real_partner = [&](std::uint64_t model) -> Ref {
+            static const bool hasSecond = has("VI_GET_SECONDARY_PLAYER_PED");
+            Ref found[2]{};
+            if (hasSecond) found[0] = A::VI_GET_SECONDARY_PLAYER_PED();
+            if (hasPersChar) {
+                const Ref pc = resolve_perschar(model == kModelLucia ? kPersCharLucia : kPersCharJason);
+                if (valid(pc)) found[1] = A::_GET_PERSCHAR_PED_INDEX(pc);
+            }
+            Ref best{};
+            std::uint64_t models[2]{};
+            for (int k = 0; k < 2; ++k) {
+                const Ref p = found[k];
+                if (!valid(p) || !A::DOES_ENTITY_EXIST(p) || same(p, player) || !A::IS_ENTITY_A_PED(p)) continue;
+                models[k] = trainer::ModelOf(p);
+                if (models[k] == trainer::ModelOf(player)) continue;
+                if (models[k] == model) return p;
+                if (k == 0) best = p;  // the game's own answer, whatever they wear or drive just now
+            }
+            static std::uint64_t told[2]{1, 1};
+            if (told[0] != models[0] || told[1] != models[1]) {
+                told[0] = models[0], told[1] = models[1];
+                char line[200];
+                std::snprintf(line, sizeof(line), "story_probe: other protagonist: second ped model %016llX, character ped model %016llX, player %016llX",
+                              static_cast<unsigned long long>(models[0]), static_cast<unsigned long long>(models[1]),
+                              static_cast<unsigned long long>(trainer::ModelOf(player)));
+                api->log(line);
+            }
+            return best;
+        };
         tryPartner.poll(tNow);
         tryTalk.poll(tNow);
         if (wantReal && !tryPartner.allowed()) wantReal.reset();
@@ -5779,14 +5833,12 @@ void run(void*) {
             const std::size_t slot = *wantReal;
             wantReal.reset();
             const auto target = find_active_clone(clones, slot);
-            static const bool hasSecond = has("VI_GET_SECONDARY_PLAYER_PED");
-            const Ref other = hasSecond ? A::VI_GET_SECONDARY_PLAYER_PED() : Ref{};
+            const Ref other = target != clones.end() ? real_partner(target->independentModel) : Ref{};
             const Vec3 at = target != clones.end() ? A::GET_ENTITY_COORDS(target->actor, true) : Vec3{NAN, NAN, NAN};
             const Vec3 me = A::GET_ENTITY_COORDS(player, true);
             const char* no = target == clones.end() || !finite(at) ? "no player"
                 : !valid(other) || !A::DOES_ENTITY_EXIST(other) || same(other, player) ? "no second protagonist"
                 : is_already_tracked(other) ? "already a player"
-                : trainer::ModelOf(other) != target->independentModel ? "another model"
                 : hasIsDead && A::IS_ENTITY_DEAD(other) ? "dead"
                 : hasInVeh && (A::IS_PED_IN_ANY_VEHICLE(other, false, false, true) ||
                                A::IS_PED_IN_ANY_VEHICLE(target->actor, false, false, true)) ? "in a vehicle" : nullptr;
@@ -5884,7 +5936,6 @@ void run(void*) {
         // takes the real one's place again once they stand beside player 1, in a mission or out of one.
         if (!storyScene && !storySwap && tNow >= nextPartnerLookMs) {
             nextPartnerLookMs = tNow + 500;
-            static const bool hasSecond = has("VI_GET_SECONDARY_PLAYER_PED");
             for (auto& c : clones) {
                 if (c.borrowed && c.storyCheckUntilMs == 0) {
                     const Vec3 at = A::GET_ENTITY_COORDS(c.actor, true);
@@ -5897,10 +5948,9 @@ void run(void*) {
                         request_remove(c.slotId, true);
                         break;
                     }
-                } else if (!c.borrowed && c.independentModel && hasSecond && !wantReal && !c.isDowned) {
-                    const Ref other = A::VI_GET_SECONDARY_PLAYER_PED();
-                    if (!valid(other) || !A::DOES_ENTITY_EXIST(other) || is_already_tracked(other) ||
-                        trainer::ModelOf(other) != c.independentModel || (hasIsVisible && !A::IS_ENTITY_VISIBLE(other))) continue;
+                } else if (!c.borrowed && c.independentModel && c.independentModel != trainer::ModelOf(player) && !wantReal && tryPartner.allowed() && !c.isDowned) {
+                    const Ref other = real_partner(c.independentModel);
+                    if (!valid(other) || is_already_tracked(other) || (hasIsVisible && !A::IS_ENTITY_VISIBLE(other))) continue;
                     const Vec3 at = A::GET_ENTITY_COORDS(other, true), me = A::GET_ENTITY_COORDS(player, true);
                     if (finite(at) && finite(me) && dist_sq(at, me) < 40.0f * 40.0f) {
                         wantReal = c.slotId;
