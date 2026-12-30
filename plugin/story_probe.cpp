@@ -3505,15 +3505,6 @@ void fire_assisted_bullet(Ref shooter, std::uint32_t weaponHash, Vec3 aimPos,
     }
 }
 
-std::vector<Ref> world_entities(std::uint32_t kind) {
-    const int count = shvi::world_get_all(kind, nullptr, 0);
-    if (count <= 0) return {};
-    std::vector<Ref> out(static_cast<std::size_t>(count) + 16);
-    const int read = shvi::world_get_all(kind, out.data(), static_cast<int>(out.size()));
-    out.resize(static_cast<std::size_t>(std::clamp(read, 0, static_cast<int>(out.size()))));
-    return out;
-}
-
 // A step on the game that may freeze it: noted in a file before it is taken, and again once the game has gone on
 // for a while. A start that finds a step begun and never finished knows it froze the game, and leaves it out.
 // Deleting the file gives it another chance.
@@ -3564,34 +3555,6 @@ private:
     std::uint64_t sinceMs_ = 0;
 };
 
-// The items lying in the world, looked for a few objects at each tick: a city holds thousands of objects, and
-// asking the game about all of them at once stops it for longer than the time between two looks.
-class PickupScan {
-public:
-    const std::vector<Ref>& items() const { return found_; }
-    void step() {
-        if (at_ >= objects_.size()) {
-            found_ = std::move(next_);
-            next_.clear();
-            objects_ = world_entities(SHVI_ENTITY_OBJECT);
-            at_ = 0;
-        }
-        const std::size_t end = std::min(objects_.size(), at_ + 120);
-        for (; at_ < end; ++at_) {
-            const Ref o = objects_[at_];
-            if (valid(o) && A::DOES_ENTITY_EXIST(o) && A::DOES_PICKUP_OBJECT_EXIST(o)) {
-                next_.push_back(o);
-                if (std::none_of(found_.begin(), found_.end(), [&](Ref f) { return same(f, o); })) found_.push_back(o);
-            }
-        }
-    }
-
-private:
-    std::vector<Ref> objects_, found_, next_;
-    std::size_t at_ = 0;
-};
-PickupScan g_pickups;
-
 bool try_clone_ground_pickup(CloneSlot& c, std::size_t cloneNumber, Vec3 cpos, Ref player, Vec3 ppos,
                              std::vector<CloneSlot>& clones, bool shareWithTeam, std::uint64_t now,
                              bool hasPickupObjExist, bool hasIsAttached, bool hasDeleteObj,
@@ -3602,8 +3565,12 @@ bool try_clone_ground_pickup(CloneSlot& c, std::size_t cloneNumber, Vec3 cpos, R
     if (now - c.lastPickupCheckMs < 250) return false;
     c.lastPickupCheckMs = now;
 
-    // Among every object of the world, not only the first 128.
-    const std::vector<Ref> objects = g_pickups.items();
+    // Never more than these: the game makes a reference for each object listed, from a small store. A city's 5500
+    // objects empty it after some 1400; then nothing in the game gets one any more, and it freezes and crashes
+    // (VODKA 0.9.2, 31 December 2026).
+    std::vector<Ref> objects(128);
+    const int listed = shvi::world_get_all(SHVI_ENTITY_OBJECT, objects.data(), static_cast<int>(objects.size()));
+    objects.resize(static_cast<std::size_t>(std::clamp(listed, 0, 128)));
     Ref bestObj{};
     float bestDist = 2.2f;
     for (const Ref obj : objects) {
@@ -4852,7 +4819,7 @@ void run(void*) {
     int sceneChanges = 0;
     bool sceneByCamera = true;
     // Taken one after the other, the next only once the game has gone on after the last.
-    Trial tryPartner{"real-partner"}, tryTalk{"partner-talk"};
+    Trial tryPartner{"real-protagonist"}, tryTalk{"partner-talk"};
     std::uint64_t togetherSinceMs = 0;
     // Player 1 and the real second protagonist play together: the game's own "partners in free roam" speech
     // relationship is on for both, as its script does, so they talk to each other.
@@ -7255,7 +7222,6 @@ void run(void*) {
                 if (line != stockTraceLast) api->log((stockTraceLast = line).c_str());
             }
         }
-        if (!storyScene && hasPickupObjExist) g_pickups.step();
         for (std::size_t i = 0; i < clones.size(); ++i) {
             auto& c = clones[i];
             if (storyScene) continue;  // the game plays its scene: no order to anyone

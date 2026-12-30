@@ -16,8 +16,7 @@
 - **Story missions**: a cutscene, a black screen or a change of protagonist shows one whole picture and leaves the actors to the game; the split comes back after. When the story takes the partner away, player 2 goes on as a copy, and takes the real one again once they stand beside player 1. When player 1 becomes the other protagonist, player 2 changes too.
 - **Split screen, light**: Ray Reconstruction keeps one history for each view (it had one for both). Two mistakes of the port to 0.9.2 are fixed: replaced shaders ran over a part of the picture only, and the optional light history (`TWINPORT_SPLIT_LUX=1`) was never recorded.
 - **Split screen, interface**: a minimap at 60 % in player 1's half, which it is centred on (`TWINPORT_MINIMAP=width,height,size` in percent changes it), and player 1's weapon wheel fits their half.
-- **Pickups**: every object near a player is looked at, not only the first 128 of the world.
-- **Freezes**: the test of the wall behind player 2's camera could fail inside the engine and lock the game as player 2 joined; after one failure no such test is made in that run. The world's items are looked for over several ticks. a new step on the game's own characters is noted in `trial-*.txt` before it is taken; one that froze the game is left out from the next start on.
+- **Freezes**: when a line test fails inside the engine, no other is made in that run. A new step on the game's own characters is noted in `trial-*.txt` before it is taken; one that froze the game is left out from the next start on.
 - **Reload**: RB, or B with nothing to pick up, really fills the magazine, on foot and as a passenger.
 - **Vehicles**: driver and passenger aim with their own view and shoot through their window; their own car no longer stops the shots.
 - **Fighting each other**: the friendly fire rule is on the menu's first page, and lets players punch each other too.
