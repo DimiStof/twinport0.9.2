@@ -4,6 +4,7 @@
 #include "coop_rules.h"
 #include "coop_input_bridge.h"
 #include "coop_tracking.h"
+#include "coop_wheel.h"
 #include "twinport_i18n.h"
 #include <algorithm>
 #include <array>
@@ -15,6 +16,7 @@
 #include <process.h>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -324,20 +326,25 @@ DriverCombat read_driver_combat(const CloneInput& in, bool keyboard, bool enable
     return {true, in.driverFireHeld, in.jumpPressed, in.driverBrakeHeld};
 }
 
+// The weapons of a player's bag by kind, one kind per slot of the wheel.
 struct WeaponWheel {
-    static constexpr std::size_t kSlots = 8;
     static constexpr std::uint64_t kHoldMs = 200;
     static constexpr std::uint64_t kMaxSampleGapMs = 300;
     InputDevice device = InputDevice::None;
     bool ready = false;
+    bool open = false;
     std::uint64_t pressedAt = 0;
     std::uint64_t sampledAt = 0;
-    std::size_t page = 0;
-    std::uint32_t selected = 0;
-    std::vector<std::uint32_t> weapons;
+    int slot = -1;  // pointed at
+    std::array<std::vector<std::uint32_t>, coop_wheel::kSlots> weapons;
+    std::array<int, coop_wheel::kSlots> shown{};
 
-    std::size_t page_count() const { return (weapons.size() + kSlots - 1) / kSlots; }
+    std::uint32_t selected() const {
+        if (slot < 0 || weapons[slot].empty()) return 0;
+        return weapons[slot][static_cast<std::size_t>(shown[slot])];
+    }
 };
+constexpr std::uint32_t kFirstAidItem = 1;  // in the wheel's list, where the others are weapons
 
 struct CloneSlot {
     Ref actor{};
@@ -401,6 +408,13 @@ struct CloneSlot {
     int clipAmmoLeft = 0;
     std::uint64_t lastAmmoEmptyTraceMs = 0;
     std::uint64_t reloadUntilMs = 0;
+    std::uint64_t reloadStartMs = 0;  // 0: no reload under way
+    int reloadStage = 0;              // 1 asked, 2 a task of its own: no other task until it ends, 3 seen running
+    bool pickedItem = false;          // an item of no known kind was just taken
+    std::string notice;               // told to this player for a few seconds
+    std::uint64_t noticeUntilMs = 0;
+    int leavePercent = 0;             // START held to leave
+    std::uint64_t lastCalmMs = 0;
     std::uint64_t lastShotMs = 0;
     std::uint64_t lastAimTaskMs = 0;
     std::uint64_t lastAimSwitchMs = 0;
@@ -1248,16 +1262,13 @@ struct SecondView {
     std::int32_t lastResult = 0;
     using SplitLayout = void (*)(unsigned, unsigned);
     SplitLayout setLayout = nullptr;
-    // How the runner shows the game's interface in the split: 1 the first player aims (crosshair in the middle
-    // of their half), 2 a smaller minimap in both halves, 4 their weapon wheel is open (it fits their half).
+    // How the runner shows the game's interface in the split, all of it in the first player's half: 1 they aim
+    // (crosshair in the middle of the half), 4 their weapon wheel is open, 8 a menu of the game covers the
+    // screen. Told at every tick: scripts stand still in a pause, and the runner takes the silence for one.
     using Interface = void (*)(unsigned);
     Interface setInterface = nullptr;
-    unsigned toldInterface = ~0u;
-    void tell_interface(bool aiming, bool wheel) {
-        const unsigned bits = (aiming ? 1u : 0u) | 2u | (wheel ? 4u : 0u);
-        if (!setInterface || toldInterface == bits) return;
-        toldInterface = bits;
-        setInterface(bits);
+    void tell_interface(bool aiming, bool wheel, bool paused) {
+        if (setInterface) setInterface((aiming ? 1u : 0u) | (wheel ? 4u : 0u) | (paused ? 8u : 0u));
     }
     unsigned layout = 1;  // 0 viewer, 1 top and bottom, 2 side by side
     bool wholeViews = false;
@@ -2511,6 +2522,7 @@ const char* weapon_display_name(std::uint32_t hash) {
     for (const auto& lo : kCloneLoadouts) {
         if (lo.loadoutHash == hash) return lo.name;
     }
+    if (const auto* known = coop_inventory::find(hash)) return known->name;
     return "Weapon";
 }
 
@@ -2569,103 +2581,90 @@ std::vector<std::uint32_t> collect_ped_weapons(Ref ped, bool hasHasWeapon, bool 
     return weapons;
 }
 
-void update_weapon_wheel(CloneSlot& c, CloneInput& in, InputDevice device, std::uint64_t now,
-                         bool hasGetCurWpn, bool hasBestWpn, bool hasHeldWpn) {
+// What the player lets go of the wheel on: a weapon (or the bare hands), or a first aid kit.
+struct WheelChoice {
+    bool made = false;
+    std::uint32_t weapon = 0;
+};
+
+WheelChoice update_weapon_wheel(CloneSlot& c, CloneInput& in, InputDevice device, std::uint64_t now,
+                                const coop_inventory::Bag& bag) {
     auto& wheel = c.weaponWheel;
+    WheelChoice choice;
     if (wheel.device != device || now - wheel.sampledAt > WeaponWheel::kMaxSampleGapMs) {
         wheel = {};
     }
     wheel.device = device;
     wheel.sampledAt = now;
     in.weaponCyclePressed = false;
-    const bool wasOpen = !wheel.weapons.empty();
-    const auto unarmed = joaat("WEAPON_UNARMED");
+    const bool wasOpen = wheel.open;
     if (!in.weaponCycleHeld) {
         // A short tap keeps the regular cycle. An interrupted or unselected hold does nothing.
         in.weaponCyclePressed = wheel.pressedAt && !wasOpen && now - wheel.pressedAt < WeaponWheel::kHoldMs;
-        if (wasOpen && wheel.selected && A::DOES_ENTITY_EXIST(c.actor) &&
-            (wheel.selected == unarmed || A::HAS_PED_GOT_WEAPON(c.actor, wheel.selected, 0, false))) {
-            A::SET_CURRENT_PED_WEAPON(c.actor, wheel.selected, true, 0, false, false, 4);
-            const auto* api = shvi::api();
-            if (api->native_call_succeeded()) {
-                // The combat code will read the weapon actually held by this ped.
-                c.weaponIdx = -1;
-                c.lastEquippedWeapon = 0;
-                c.pendingEquipWeapon = 0;
-                c.pendingEquipUntilMs = 0;
-                char line[96];
-                std::snprintf(line, sizeof(line), "story_probe: P2 weapon wheel selected=%08X", wheel.selected);
-                api->log(line);
-            }
-        }
+        if (wasOpen && wheel.selected()) choice = {true, wheel.selected()};
+        wheel = {};
+        wheel.device = device;
+        wheel.sampledAt = now;
         wheel.ready = true;
-        wheel.pressedAt = 0;
-        wheel.weapons.clear();
     } else if (wheel.ready) {
         if (!wheel.pressedAt) wheel.pressedAt = now;
         if (now - wheel.pressedAt >= WeaponWheel::kHoldMs) {
             if (!wasOpen) {
-                wheel.weapons = collect_ped_weapons(c.actor, true, hasGetCurWpn, hasBestWpn, hasHeldWpn);
-                for (const auto weapon : c.extraWeapons) {
-                    if (A::HAS_PED_GOT_WEAPON(c.actor, weapon, 0, false)) push_unique_weapon(wheel.weapons, weapon);
+                wheel.open = true;
+                using coop_inventory::Kind;
+                wheel.weapons[static_cast<std::size_t>(Kind::Melee)].push_back(joaat("WEAPON_UNARMED"));
+                for (const auto& e : bag.weapons) {
+                    const auto* known = coop_inventory::find(e.weapon);
+                    if (!known) continue;
+                    auto& list = wheel.weapons[static_cast<std::size_t>(known->kind)];
+                    if (e.weapon == bag.held) {
+                        wheel.shown[static_cast<std::size_t>(known->kind)] = static_cast<int>(list.size());
+                        wheel.slot = static_cast<int>(known->kind);
+                    }
+                    list.push_back(e.weapon);
                 }
-                // Nameless entries are gadgets that cannot be held this way (in game: 5595784F left P2 empty-handed).
-                wheel.weapons.erase(std::remove_if(wheel.weapons.begin(), wheel.weapons.end(), [](std::uint32_t w) {
-                    return std::strcmp(weapon_display_name(w), "Weapon") == 0;
-                }), wheel.weapons.end());
-                std::sort(wheel.weapons.begin(), wheel.weapons.end());
-                wheel.weapons.insert(wheel.weapons.begin(), unarmed);
-                wheel.page = 0;
-                wheel.selected = 0;
+                if (bag.firstAid > 0) wheel.weapons[static_cast<std::size_t>(Kind::Item)].push_back(kFirstAidItem);
             }
-            if (in.reloadPressed && wheel.page_count() > 1) {
-                wheel.page = (wheel.page + 1) % wheel.page_count();
-                wheel.selected = 0;
-            } else if (std::hypot(in.aimRight, in.aimUp) >= 0.60f) {
-                constexpr int slots = static_cast<int>(WeaponWheel::kSlots);
-                const float angle = std::atan2(in.aimRight, in.aimUp);
-                const int direction = static_cast<int>(std::lround(angle * slots / kTwoPi));
-                const auto index = wheel.page * slots + (direction + slots) % slots;
-                wheel.selected = index < wheel.weapons.size() ? wheel.weapons[index] : 0;
-            }
+            if (std::hypot(in.aimRight, in.aimUp) >= 0.60f) wheel.slot = coop_wheel::slot_at(in.aimRight, in.aimUp);
+            // RB / R1: the next weapon of that kind.
+            if (in.reloadPressed && wheel.slot >= 0 && !wheel.weapons[wheel.slot].empty())
+                wheel.shown[wheel.slot] = (wheel.shown[wheel.slot] + 1) % static_cast<int>(wheel.weapons[wheel.slot].size());
         }
     }
-    if (wasOpen || !wheel.weapons.empty()) {
+    if (wasOpen || wheel.open) {
         in.aimRight = in.aimUp = 0;
         in.aim = in.fire = in.reloadPressed = false;
     }
+    return choice;
 }
 
-// Uses the same design units and transport as P2's ammo HUD.
-void append_weapon_wheel(shvi::ui::DrawList& hud, const WeaponWheel& wheel, float width, float height) {
-    using namespace shvi::ui;
-    const float cx = width * 0.5f, cy = height * 0.5f;
-    constexpr float tileW = 0.150f, tileH = 0.045f;
-    constexpr float step = kTwoPi / WeaponWheel::kSlots;
-    constexpr Color white{240, 248, 243, 255};
-    constexpr Color accent{95, 245, 130, 255};
-    for (std::size_t slot = 0; slot < WeaponWheel::kSlots; ++slot) {
-        const auto index = wheel.page * WeaponWheel::kSlots + slot;
-        if (index >= wheel.weapons.size()) break;
-        const auto weapon = wheel.weapons[index];
-        const bool selected = weapon == wheel.selected;
-        const float x = cx + std::sin(step * slot) * 0.237f;
-        const float y = cy - std::cos(step * slot) * 0.302f;
-        const std::string label = weapon == joaat("WEAPON_UNARMED") ? tr("weapon.unarmed", "Unarmed")
-                                                                    : weapon_display_name(weapon);
-        hud.push_back({DrawCmd::Rect, x - tileW * 0.5f, y - tileH * 0.5f, tileW, tileH, {9, 15, 13, 230}, {}});
-        if (selected) {
-            hud.push_back({DrawCmd::Rect, x - tileW * 0.5f, y + tileH * 0.5f - 0.004f, tileW, 0.004f, accent, {}});
+std::vector<coop_wheel::Slot> wheel_slots(const WeaponWheel& wheel, const coop_inventory::Bag& bag, bool unlimited) {
+    std::vector<coop_wheel::Slot> slots(coop_wheel::kSlots);
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+        const auto& list = wheel.weapons[i];
+        auto& slot = slots[i];
+        slot.filled = !list.empty();
+        slot.count = static_cast<int>(list.size());
+        slot.index = wheel.shown[i];
+        if (list.empty()) {
+            slot.name = tr("wheel.empty", "Empty");
+            continue;
         }
-        hud.push_back({DrawCmd::Text, x, y - 0.012f, 0, 0, selected ? accent : white,
-                       FitText(label, tileW - 0.014f, 0.32f, font::Bold, Style{}), 0.32f, font::Bold, Align::Center});
+        const std::uint32_t weapon = list[static_cast<std::size_t>(wheel.shown[i])];
+        if (weapon == kFirstAidItem) {
+            slot.name = tr("wheel.first_aid", "First aid kit");
+            slot.ammo = "x" + std::to_string(bag.firstAid);
+        } else if (weapon == joaat("WEAPON_UNARMED")) {
+            slot.name = tr("weapon.unarmed", "Unarmed");
+        } else {
+            slot.name = weapon_display_name(weapon);
+            const auto* known = coop_inventory::find(weapon);
+            for (const auto& e : bag.weapons)
+                if (e.weapon == weapon && known && known->kind != coop_inventory::Kind::Melee)
+                    slot.ammo = unlimited ? tr("menu.rules.ammo_unlimited", "Unlimited") : std::to_string(e.ammo);
+        }
     }
-    if (wheel.page_count() > 1) {
-        char page[48];
-        std::snprintf(page, sizeof(page), "RB/R1  %zu/%zu", wheel.page + 1, wheel.page_count());
-        hud.push_back({DrawCmd::Rect, cx - tileW * 0.5f, cy - tileH * 0.5f, tileW, tileH, {9, 15, 13, 230}, {}});
-        hud.push_back({DrawCmd::Text, cx, cy - 0.010f, 0, 0, white, page, 0.29f, font::Bold, Align::Center});
-    }
+    return slots;
 }
 
 void grant_ammo_to_ped(Ref ped, std::uint32_t weaponHash, bool hasSetAmmoByType, bool hasRecAmmo, bool hasRefill) {
@@ -3607,11 +3606,9 @@ bool try_clone_ground_pickup(CloneSlot& c, std::size_t cloneNumber, Vec3 cpos, R
         return true;
     }
 
-    // Clone-only mode: grant health/ammo to this clone and consume the pickup object
-    if (hasSetHealth) A::SET_ENTITY_HEALTH(c.actor, 200, Ref{}, false, false);
+    // Clone-only mode: into this player's bag, and the pickup object is used up
     if (!c.armed && hasGiveWpnCol) arm_clone(c, hasGiveWpnCol);
-    grant_ammo_to_ped(c.actor, c.lastEquippedWeapon, hasSetAmmoByType, hasRecAmmo, hasRefill);
-    if (!realAmmo && c.clipAmmoLeft < 30) c.clipAmmoLeft = 30;
+    c.pickedItem = true;  // what it gives: the caller, with the player's bag
 
     if (hasSetMission) A::SET_ENTITY_AS_MISSION_ENTITY(bestObj, true, true);
     if (hasDeleteObj) {
@@ -3628,10 +3625,26 @@ bool try_clone_ground_pickup(CloneSlot& c, std::size_t cloneNumber, Vec3 cpos, R
     return true;
 }
 
-// Where a clone's shot starts: its gun, else its chest.
+// Natives of the magazine and of the reload task, looked up once in run().
+bool g_clipNative = false, g_reloadTask = false, g_reloadRead = false;
+
+// Player 2's shots are lines drawn by us, so the game sees their gun always loaded and refuses to reload it:
+// its magazine is emptied first. With the arms already busy MAKE_PED_RELOAD can do nothing, tick_reload sees it.
+void start_reload(CloneSlot& c, std::uint32_t weapon, int full, std::uint64_t now, bool hasReload) {
+    if (g_clipNative) A::SET_AMMO_IN_CLIP(c.actor, weapon, 0);
+    if (hasReload) A::MAKE_PED_RELOAD(c.actor);
+    c.clipWeapon = weapon;
+    c.clipAmmoLeft = full;
+    c.reloadUntilMs = now + 1800;
+    c.reloadStartMs = now;
+    c.reloadStage = 1;
+}
+
 // A new magazine asked by the player: the animation, and the rounds the shots are counted from.
 bool reload_clone(CloneSlot& c, std::uint32_t weapon, std::uint64_t now, bool hasReload, bool hasMaxClip, bool realAmmo) {
     if (!is_firearm_weapon(weapon) || !hasReload || now < c.reloadUntilMs) return false;
+    const auto* known = coop_inventory::find(weapon);
+    if (known && known->kind == coop_inventory::Kind::Melee) return false;
     int cap = hasMaxClip ? A::GET_MAX_AMMO_IN_CLIP(c.actor, weapon) : 30;
     if (cap <= 0 || cap > 500) cap = 30;
     int full = cap;
@@ -3640,13 +3653,59 @@ bool reload_clone(CloneSlot& c, std::uint32_t weapon, std::uint64_t now, bool ha
         full = std::clamp(type ? A::GET_PED_AMMO_BY_TYPE(c.actor, type) : 0, 0, cap);
     }
     if (full <= 0 || (c.clipWeapon == weapon && c.clipAmmoLeft >= full)) return false;
-    A::MAKE_PED_RELOAD(c.actor);
-    c.clipWeapon = weapon;
-    c.clipAmmoLeft = full;
-    c.reloadUntilMs = now + 1800;
+    start_reload(c, weapon, full, now, hasReload);
     return true;
 }
 
+// True while the reload has the body: a walk or aim order would cut it short.
+bool tick_reload(CloneSlot& c, std::uint64_t now, bool inVehicle) {
+    if (!c.reloadStartMs) return false;
+    const auto age = now - c.reloadStartMs;
+    const bool running = g_reloadRead && A::IS_PED_RELOADING(c.actor);
+    if (c.reloadStage == 1 && !running && age >= 150 && age < 600 && g_reloadTask && g_reloadRead && !inVehicle) {
+        A::TASK_RELOAD_WEAPON(c.actor, true);
+        c.reloadStage = 2;
+        c.reloadUntilMs = now + 2600;
+        c.wasMoving = false;
+        c.lastTaskHdgRad = -10.0f;
+        return true;
+    }
+    const bool own = c.reloadStage >= 2;
+    if (c.reloadStage == 2 && running) c.reloadStage = 3;
+    // Its own task never began, or it has ended.
+    const bool over = now >= c.reloadUntilMs || (own && ((c.reloadStage == 3 && !running) || (c.reloadStage == 2 && age >= 900)));
+    if (!over) return own;
+    if (g_clipNative) A::SET_AMMO_IN_CLIP(c.actor, c.clipWeapon, std::max(1, c.clipAmmoLeft));
+    c.reloadStartMs = 0;
+    c.reloadStage = 0;
+    c.reloadUntilMs = now;
+    if (own) c.wasAiming = c.wasMoving = false;  // the aim or the walk is given again
+    return false;
+}
+
+// Player 1 under their teammates' fire (the "fight each other" rule): the shot that would kill them puts them
+// on the ground instead, to be revived as the others are. Their death is the game's: hospital and loading.
+struct PlayerOneFall {
+    Ref ped{};
+    bool watch = false;   // the rule is on and they stand on their feet
+    bool asked = false;   // a shot has just done it
+    float loss = 0.0f;    // the most a hit took from them lately, share of their health
+};
+PlayerOneFall g_p1Fall;
+
+// Where a line from `from` through `to` passes a standing body at `at`: 0 beside it, 1 the body, 2 the head.
+int line_meets_body(Vec3 from, Vec3 to, Vec3 at) {
+    const float dx = to.x - from.x, dy = to.y - from.y, dz = to.z - from.z;
+    const float flat = dx * dx + dy * dy;
+    if (!(flat > 1e-4f)) return 0;
+    const float t = ((at.x - from.x) * dx + (at.y - from.y) * dy) / flat;
+    if (!(t > 0.0f)) return 0;
+    if (std::hypot(from.x + dx * t - at.x, from.y + dy * t - at.y) > 0.34f) return 0;
+    const float z = from.z + dz * t - at.z;
+    return z < -1.05f || z > 0.95f ? 0 : z > 0.55f ? 2 : 1;
+}
+
+// Where a clone's shot starts: its gun, else its chest.
 Vec3 clone_muzzle(Ref actor, bool hasWpnEnt) {
     Vec3 from = A::GET_ENTITY_COORDS(actor, true);
     from.z += 0.45f;
@@ -3734,7 +3793,7 @@ void fire_clone_weapon(CloneSlot& c, std::uint32_t weaponHash, Vec3 aimPos, std:
         c.clipAmmoLeft = realAmmo ? std::min(cap, stock) : cap;
     }
     if (c.clipAmmoLeft <= 0) {
-        if (hasReload) A::MAKE_PED_RELOAD(c.actor);
+        start_reload(c, weaponHash, 0, now, hasReload);
         const bool reloadDispatched = logAmmo && hasReload && dispatched();
         int cap = hasMaxClip ? A::GET_MAX_AMMO_IN_CLIP(c.actor, weaponHash) : 30;
         if (cap <= 0 || cap > 500) cap = 30;
@@ -3744,7 +3803,6 @@ void fire_clone_weapon(CloneSlot& c, std::uint32_t weaponHash, Vec3 aimPos, std:
             if (!dispatched()) after = -1;
         }
         c.clipAmmoLeft = realAmmo ? std::clamp(after, 0, cap) : cap;
-        c.reloadUntilMs = now + 1800;
         if (logAmmo) {
             char msg[208];
             std::snprintf(msg, sizeof(msg),
@@ -3797,6 +3855,32 @@ void fire_clone_weapon(CloneSlot& c, std::uint32_t weaponHash, Vec3 aimPos, std:
                 }
                 // Auto looks for a target in the open, unless the player picked this one.
                 if (!headClear && !c.lockChosen) c.lockSeenMs = 0;
+            }
+        }
+    }
+    if (g_friendlyFire && g_p1Fall.watch && valid(g_p1Fall.ped) && finite(from)) {
+        const Vec3 at = A::GET_ENTITY_COORDS(g_p1Fall.ped, true);
+        const int met = finite(at) ? line_meets_body(from, aimPos, at) : 0;
+        if (met) {
+            const float most = static_cast<float>(std::max(1, A::GET_ENTITY_MAX_HEALTH(g_p1Fall.ped, false)));
+            const float left = static_cast<float>(A::GET_ENTITY_HEALTH(g_p1Fall.ped)) / most;
+            const bool kills = met == 2 || left <= std::max(0.34f, g_p1Fall.loss * 1.3f) ||
+                (pellets > 1 && left < 0.8f && dist_sq(from, at) < 8.0f * 8.0f);
+            Vec3 a = from, b = aimPos, stop{};
+            bullet_segment(a, b);
+            Ref what{};
+            const bool covered = kills && hasShapeTest && !g_lineTestsOff &&
+                probe_shot(a, b, c.actor, g_p1Fall.ped, stop, what) && !same(what, g_p1Fall.ped);
+            if (kills && !covered) {
+                g_p1Fall.asked = true;
+                // The shot is seen and heard, past them.
+                const float ax = aimPos.x - from.x, ay = aimPos.y - from.y;
+                const float d = std::max(0.1f, std::hypot(ax, ay));
+                const float aside = 1.2f * std::max(1.0f, d / std::max(1.0f, std::sqrt(dist_sq(from, at))));
+                aimPos.x += ay / d * aside;
+                aimPos.y -= ax / d * aside;
+                pellets = 1;
+                spread = 0.0f;
             }
         }
     }
@@ -4068,8 +4152,10 @@ bool refresh_walk_task(const CloneSlot& clone, float heading, float pace, std::u
     if (!clone.wasMoving || clone.lastTaskHdgRad < 0.0f) return true;
     const auto elapsed = now - clone.lastWalkTaskMs;
     const float turn = angle_diff_rad(heading, clone.lastTaskHdgRad);
-    return turn > 0.32f || (elapsed >= 90 && (turn > 0.13f ||
-        std::fabs(pace - clone.lastWalkPace) > 0.20f)) || elapsed >= 450;
+    // Each order starts the steps again, which shows as a jerk: as few as keep the player's direction. The pace
+    // and the small turns go through the desired heading and pace, set at every tick.
+    return (turn > 0.35f && elapsed >= 100) || (elapsed >= 250 && (turn > 0.15f ||
+        std::fabs(pace - clone.lastWalkPace) > 0.80f)) || elapsed >= 900;
 }
 
 // A walk task replaces TASK_JUMP, so movement waits until the jump, vault or climb has ended.
@@ -4479,6 +4565,274 @@ void run(void*) {
         }
     };
 
+    std::vector<CloneSlot> clones;
+    // --- The players' bags (coop_inventory.h), kept in coop-inventory.ini
+    g_clipNative = has("SET_AMMO_IN_CLIP");
+    g_reloadTask = has("TASK_RELOAD_WEAPON");
+    g_reloadRead = has("IS_PED_RELOADING");
+    const bool hasGameTimer = has("GET_GAME_TIMER");
+    int lastGameClock = 0;
+    std::uint64_t gameClockMs = 0, p1WheelSinceMs = 0, p1WheelUntilMs = 0;
+    std::array<coop_inventory::Bag, kMaxClones> bags;
+    std::array<std::uint64_t, kMaxClones> bagSyncMs{}, bagSaveMs{}, bagFreshUntilMs{};
+    const auto bags_path = [] {
+        const auto input = coop_input::PreferencesPath();
+        return input.empty() ? input : input.parent_path() / "coop-inventory.ini";
+    };
+    std::map<std::string, std::string> bagLines;
+    if (!bags_path().empty())
+        for (const auto& [key, value] : twinport_i18n::parse(read_small_text(bags_path()))) bagLines[key] = value;
+    const auto save_bag = [&](std::size_t slot) {
+        auto& bag = bags[slot];
+        if (bag.key.empty() || !bag.dirty) return;
+        bag.dirty = false;
+        bagSaveMs[slot] = now_ms();
+        bagLines[bag.key] = coop_inventory::serialize(bag);
+        std::string text = "# TwinPort: what players 2 to 4 carry, per character (weapon:ammunition), written by the mod\n";
+        for (const auto& [key, value] : bagLines) text += key + " = " + value + "\n";
+        const auto path = bags_path();
+        if (path.empty() || !coop_input::SavePreferences(path, text)) api->log("story_probe: the inventory could not be saved");
+    };
+    const auto notify = [&](CloneSlot& c, std::string text) {
+        c.notice = std::move(text);
+        c.noticeUntilMs = now_ms() + 3500;
+    };
+    const auto ped_has = [&](const CloneSlot& c, std::uint32_t weapon) {
+        return hasHasWeapon && A::HAS_PED_GOT_WEAPON(c.actor, weapon, 0, false);
+    };
+    // The setter raises a stock and stops at the type's maximum; with a reason of use it also lowers it.
+    const auto set_stock = [&](const CloneSlot& c, std::uint32_t weapon, int rounds) {
+        if (!hasAmmoStock) return;
+        const std::uint32_t type = A::GET_PED_AMMO_TYPE_FROM_WEAPON(c.actor, weapon);
+        if (!type) return;
+        const int stock = A::GET_PED_AMMO_BY_TYPE(c.actor, type);
+        if (stock != rounds) A::SET_PED_AMMO_BY_TYPE(c.actor, type, rounds, stock > rounds ? ammo_debit_reason() : 0);
+    };
+    const auto equip_from_bag = [&](CloneSlot& c, std::uint32_t weapon) {
+        auto& bag = bags[c.slotId];
+        c.pendingEquipWeapon = 0;
+        c.pendingEquipUntilMs = 0;
+        c.reloadStartMs = 0;
+        c.reloadStage = 0;
+        c.reloadUntilMs = 0;
+        const bool bare = !is_firearm_weapon(weapon);
+        if (bare || ped_has(c, weapon)) {
+            c.weaponIdx = bare ? -1 : 0;
+            c.lastEquippedWeapon = bare ? 0 : weapon;
+            if (hasSetWeapon) A::SET_CURRENT_PED_WEAPON(c.actor, bare ? joaat("WEAPON_UNARMED") : weapon, true, 0, false, false, 4);
+            bag.held = bare ? 0 : weapon;
+            bag.dirty = true;
+            return;
+        }
+        const auto* known = coop_inventory::find(weapon);
+        // A loadout takes the place of all a character carries. Never on the game's own protagonist: their
+        // weapons are part of the player's saved game.
+        if (c.borrowed || !known || !known->loadout || !hasGiveWpnCol) {
+            notify(c, trf("bag.not_this_character", "{0}: not while playing the real character", {weapon_display_name(weapon)}));
+            return;
+        }
+        A::_GIVE_WEAPON_COLLECTION_TO_PED(c.actor, known->loadout, 0x066532DDu);
+        for (auto& e : bag.weapons) e.carried = false;
+        c.armed = true;
+        c.weaponIdx = -1;
+        c.lastEquippedWeapon = 0;
+        c.pendingEquipWeapon = weapon;
+        c.pendingEquipUntilMs = now_ms() + 8000;
+        bag.held = weapon;
+        bag.dirty = true;
+        notify(c, trf("bag.drawing", "{0}...", {weapon_display_name(weapon)}));
+    };
+    // A short press of the weapon button: the next weapon of the bag that can be had, the bare hands last.
+    const auto next_in_bag = [&](CloneSlot& c) {
+        auto& bag = bags[c.slotId];
+        std::vector<std::uint32_t> list;
+        for (const auto& e : bag.weapons) {
+            const auto* known = coop_inventory::find(e.weapon);
+            if (e.carried || (!c.borrowed && known && known->loadout)) list.push_back(e.weapon);
+        }
+        if (list.empty()) return false;
+        list.push_back(0);
+        const std::uint32_t cur = clone_current_weapon(c.actor, hasGetCurWpn, hasHeldWpn);
+        const auto at = std::find(list.begin(), list.end(), c.pendingEquipUntilMs > now_ms() ? c.pendingEquipWeapon : cur);
+        equip_from_bag(c, at == list.end() || at + 1 == list.end() ? list.front() : *(at + 1));
+        return true;
+    };
+    // Twice a second: what the character really holds into the bag, and the bag's ammunition into a weapon that
+    // has just come into their hands.
+    const auto sync_bag = [&](CloneSlot& c, bool realAmmo) {
+        const auto now = now_ms();
+        if (c.slotId >= bags.size() || now - bagSyncMs[c.slotId] < 500) return;
+        bagSyncMs[c.slotId] = now;
+        auto& bag = bags[c.slotId];
+        const Ref p1 = A::PLAYER_PED_ID();
+        const auto model = c.independentModel ? c.independentModel : trainer::ModelOf(p1);
+        const std::string key = "p" + std::to_string(c.slotId + 2) + "." +
+            (c.usesNpcAppearance ? "guest" : model == kModelJason ? "jason" : model == kModelLucia ? "lucia" : "guest");
+        static std::array<Ref, kMaxClones> bagActor{};
+        if (bag.key != key) {
+            save_bag(c.slotId);
+            const auto line = bagLines.find(key);
+            bag = coop_inventory::parse(key, line == bagLines.end() ? std::string{} : line->second);
+            // Nothing kept for this character yet: the weapons they start with are theirs.
+            bagFreshUntilMs[c.slotId] = bag.weapons.empty() ? now + 10000 : 0;
+            bagActor[c.slotId] = {};
+        }
+        if (!same(bagActor[c.slotId], c.actor)) {
+            bagActor[c.slotId] = c.actor;
+            for (auto& e : bag.weapons) e.carried = false;
+            if (bag.held && !c.borrowed) equip_from_bag(c, bag.held);
+        }
+        for (const auto& w : coop_inventory::kWeapons) {
+            auto* e = bag.entry(w.hash);
+            if (!ped_has(c, w.hash)) {
+                if (e) e->carried = false;
+                continue;
+            }
+            const std::uint32_t type = hasAmmoStock && w.kind != coop_inventory::Kind::Melee
+                ? A::GET_PED_AMMO_TYPE_FROM_WEAPON(c.actor, w.hash) : 0;
+            const int stock = type ? std::max(0, A::GET_PED_AMMO_BY_TYPE(c.actor, type)) : 0;
+            if (!e) {
+                // What a loadout brings along is not theirs, but for the first one and the menu's choices.
+                const bool theirs = c.borrowed || now < bagFreshUntilMs[c.slotId] ||
+                    std::find(c.extraWeapons.begin(), c.extraWeapons.end(), w.hash) != c.extraWeapons.end();
+                if (!theirs) continue;
+                bag.add(w.hash, stock);
+                bag.entry(w.hash)->carried = true;
+            } else if (!e->carried) {
+                e->carried = true;
+                if (c.borrowed) e->ammo = stock;  // the game keeps its own count for its own protagonist
+                else if (type && realAmmo) set_stock(c, w.hash, e->ammo);
+            } else if (type && realAmmo && e->ammo != stock) {
+                e->ammo = std::min(stock, coop_inventory::kMaxAmmo);
+                bag.dirty = true;
+            }
+        }
+        const std::uint32_t cur = clone_current_weapon(c.actor, hasGetCurWpn, hasHeldWpn);
+        if (now >= c.pendingEquipUntilMs && cur != bag.held && (!cur || bag.entry(cur))) {
+            bag.held = cur;
+            bag.dirty = true;
+        }
+        if (bag.dirty && now - bagSaveMs[c.slotId] >= 3000) save_bag(c.slotId);
+    };
+    // A weapon found: into the bag, or the nearest thing to it a loadout can bring.
+    const auto stash_weapon = [&](CloneSlot& c, std::uint32_t found, bool realAmmo) {
+        const auto* known = coop_inventory::find(found);
+        if (!known) return false;
+        if (!ped_has(c, found) && !c.borrowed) known = coop_inventory::bringable(found);
+        if (!known) return false;
+        using coop_inventory::Kind;
+        const int rounds = known->kind == Kind::Melee ? 0 : known->kind == Kind::Sniper ? 10 :
+            known->kind == Kind::Shotgun ? 12 : known->kind == Kind::Pistol ? 24 : 45;
+        auto& bag = bags[c.slotId];
+        const bool fresh = bag.add(known->hash, rounds);
+        auto* e = bag.entry(known->hash);
+        if (e->carried && realAmmo && rounds) set_stock(c, known->hash, e->ammo);
+        const std::string name = weapon_display_name(known->hash);
+        notify(c, fresh || !rounds ? trf("bag.picked_up", "Picked up {0}", {name})
+                                   : trf("bag.ammo", "{0}: +{1} rounds", {name, std::to_string(rounds)}));
+        api->log(("story_probe: player " + std::to_string(c.slotId + 2) + " picked up " + name).c_str());
+        return true;
+    };
+    const auto use_first_aid = [&](CloneSlot& c) {
+        auto& bag = bags[c.slotId];
+        if (bag.firstAid <= 0 || !hasSetHealth || !hasHealthRead) return;
+        const int most = A::GET_ENTITY_MAX_HEALTH(c.actor, false);
+        if (most <= 0 || A::GET_ENTITY_HEALTH(c.actor) >= most) {
+            notify(c, tr("bag.health_full", "Health is already full"));
+            return;
+        }
+        A::SET_ENTITY_HEALTH(c.actor, most, Ref{}, false, false);
+        --bag.firstAid;
+        bag.dirty = true;
+        notify(c, tr("bag.healed", "First aid kit used"));
+    };
+    // An item whose kind the game does not tell: it heals a hurt player, else it is a kit for later; and some
+    // ammunition for the gun in hand.
+    const auto take_item = [&](CloneSlot& c, bool realAmmo) {
+        c.pickedItem = false;
+        auto& bag = bags[c.slotId];
+        const int most = hasHealthRead ? A::GET_ENTITY_MAX_HEALTH(c.actor, false) : 0;
+        std::string text = tr("bag.item", "Picked up supplies");
+        if (most > 0 && hasSetHealth && A::GET_ENTITY_HEALTH(c.actor) < most * 9 / 10) {
+            A::SET_ENTITY_HEALTH(c.actor, most, Ref{}, false, false);
+        } else if (bag.firstAid < coop_inventory::kMaxFirstAid) {
+            ++bag.firstAid;
+            bag.dirty = true;
+            text = tr("bag.first_aid", "Picked up a first aid kit");
+        }
+        auto* e = bag.entry(clone_current_weapon(c.actor, hasGetCurWpn, hasHeldWpn));
+        const auto* known = e ? coop_inventory::find(e->weapon) : nullptr;
+        if (known && known->kind != coop_inventory::Kind::Melee) {
+            bag.add(e->weapon, 20);
+            if (e->carried && realAmmo) set_stock(c, e->weapon, e->ammo);
+        }
+        notify(c, text);
+    };
+    // The weapon of someone who has fallen: what they held is remembered while they stood, as it is no longer
+    // theirs once dropped.
+    struct Armed { Ref ped; std::uint32_t weapon; std::uint64_t seenMs; bool taken; };
+    std::vector<Armed> armedPeds;
+    std::uint64_t armedLookMs = 0;
+    const auto remember_armed = [&](Vec3 around) {
+        const auto now = now_ms();
+        if (now - armedLookMs < 1000 || !finite(around)) return;
+        armedLookMs = now;
+        const Ref p1 = A::PLAYER_PED_ID();
+        armedPeds.erase(std::remove_if(armedPeds.begin(), armedPeds.end(), [&](const Armed& a) {
+            return now - a.seenMs > 60000 || !A::DOES_ENTITY_EXIST(a.ped);
+        }), armedPeds.end());
+        for (const Ref ped : world_peds()) {
+            if (!valid(ped) || same(ped, p1) || is_teammate(ped, p1, clones) || !A::DOES_ENTITY_EXIST(ped)) continue;
+            const Vec3 at = A::GET_ENTITY_COORDS(ped, true);
+            if (!finite(at) || dist_sq(at, around) > 45.0f * 45.0f || (hasIsDead && A::IS_ENTITY_DEAD(ped))) continue;
+            const std::uint32_t weapon = clone_current_weapon(ped, hasGetCurWpn, hasHeldWpn);
+            if (!coop_inventory::find(weapon)) continue;
+            const auto known = std::find_if(armedPeds.begin(), armedPeds.end(), [&](const Armed& a) { return same(a.ped, ped); });
+            if (known != armedPeds.end()) known->weapon = weapon, known->seenMs = now;
+            else if (armedPeds.size() < 64) armedPeds.push_back({ped, weapon, now, false});
+        }
+    };
+    const auto loot_weapon = [&](CloneSlot& c, Vec3 at, float reach, bool realAmmo) {
+        remember_armed(at);
+        for (auto& a : armedPeds) {
+            if (a.taken || !A::DOES_ENTITY_EXIST(a.ped) || !hasIsDead || !A::IS_ENTITY_DEAD(a.ped)) continue;
+            const Vec3 where = A::GET_ENTITY_COORDS(a.ped, true);
+            if (!finite(where) || dist_sq(where, at) > reach * reach) continue;
+            a.taken = true;
+            if (stash_weapon(c, a.weapon, realAmmo)) return true;
+        }
+        return false;
+    };
+
+    // --- Player 1 on the ground (g_p1Fall)
+    const bool hasKnockOut = has("TASK_KNOCKED_OUT"), hasInvincible = has("SET_ENTITY_INVINCIBLE");
+    const bool hasDamagedBy = has("HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY") && has("CLEAR_ENTITY_LAST_DAMAGE_ENTITY");
+    const bool hasDeathSource = has("GET_PED_SOURCE_OF_DEATH");
+    struct { bool down = false; Ref ped{}; std::uint64_t sinceMs = 0, helpMs = 0, safeUntilMs = 0; int percent = 0; int health = 0; } p1Down;
+    const auto drop_player_one = [&](Ref ped, bool inVehicle) {
+        p1Down.down = true;
+        p1Down.ped = ped;
+        p1Down.sinceMs = now_ms();
+        p1Down.helpMs = 0;
+        p1Down.percent = 0;
+        if (hasInvincible) A::SET_ENTITY_INVINCIBLE(ped, true);
+        if (hasSetHealth && hasHealthRead) A::SET_ENTITY_HEALTH(ped, std::max(1, A::GET_ENTITY_MAX_HEALTH(ped, false) / 4), Ref{}, false, false);
+        if (hasKnockOut && !inVehicle) A::TASK_KNOCKED_OUT(ped, 600000, true);
+        api->log("story_probe: player 1 is down by a teammate, waiting for a revive");
+    };
+    const auto raise_player_one = [&] {
+        if (!p1Down.down) return;
+        p1Down.down = false;
+        p1Down.percent = 0;
+        p1Down.safeUntilMs = now_ms() + 1500;
+        if (valid(p1Down.ped) && A::DOES_ENTITY_EXIST(p1Down.ped)) {
+            if (has("CLEAR_PED_TASKS_IMMEDIATELY")) A::CLEAR_PED_TASKS_IMMEDIATELY(p1Down.ped, true, true);
+            if (hasSetHealth && hasHealthRead)
+                A::SET_ENTITY_HEALTH(p1Down.ped, std::max(1, A::GET_ENTITY_MAX_HEALTH(p1Down.ped, false) * 6 / 10), Ref{}, false, false);
+        }
+        api->log("story_probe: player 1 is back on their feet");
+    };
+
     // Stand a downed player back up beside player 1, with the same appearance (menu or automatic revive).
     const auto revive_clone = [&](CloneSlot& c, Ref curPlayer, bool inPlace) {
         if (hasResurrect) A::RESURRECT_PED(c.actor);
@@ -4683,7 +5037,6 @@ void run(void*) {
     };
 
     std::vector<PendingSpawn> pendingSpawns;
-    std::vector<CloneSlot> clones;
     std::array<ClonePreferences, kMaxClones> slotPreferences{};
     std::array<bool, kMaxClones> spawnFailed{};
     coop_input::Bridge inputBridge;
@@ -4756,6 +5109,8 @@ void run(void*) {
                                   : std::array<std::uint64_t, 2>{kModelLucia, kModelJason};
     };
     std::optional<JoinPick> joinPick;
+    std::array<std::uint64_t, 4> leaveSinceMs{};
+    std::array<bool, 4> leaveArmed{};
     std::array<bool, kMaxClones> joinedAs{};  // this slot's pending player chose who to be
     bool prevStart[4]{true, true, true, true};  // Start held while loading must not add a player
     bool coopCamPausedForVeh = false;
@@ -4781,7 +5136,7 @@ void run(void*) {
     };
     bool borrowingEnabled = true;
     bool clonePickupsEnabled = true;
-    bool sharePickupsEnabled = true;
+    bool sharePickupsEnabled = false;  // each player their own bag, unless the menu says otherwise
     bool autoProtUsesKeyboard = false;
     Vec3 lastKnownPlayerPos{};
     bool hasLastPlayerPos = false;
@@ -4819,7 +5174,7 @@ void run(void*) {
     int sceneChanges = 0;
     bool sceneByCamera = true;
     // Taken one after the other, the next only once the game has gone on after the last.
-    Trial tryPartner{"real-protagonist"}, tryTalk{"partner-talk"};
+    Trial tryPartner{"real-protagonist"}, tryTalk{"partner-talk"}, tryRise{"player-one-rise"};
     std::uint64_t togetherSinceMs = 0;
     // Player 1 and the real second protagonist play together: the game's own "partners in free roam" speech
     // relationship is on for both, as its script does, so they talk to each other.
@@ -5201,6 +5556,33 @@ void run(void*) {
             api->log("story_probe: player removal requested");
             return true;
         };
+
+        // START held for 3 s: that player leaves. The press that joined does not count until it is let go.
+        for (std::size_t pad = 0; pad < kControllerSlots.size(); ++pad) {
+            const auto owner = std::find_if(clones.begin(), clones.end(),
+                [&](const CloneSlot& c) { return c.device == kControllerSlots[pad]; });
+            if (owner == clones.end()) {
+                leaveArmed[pad] = false;
+                leaveSinceMs[pad] = 0;
+                continue;
+            }
+            const bool down = padConnected[pad] && (padStates[pad].Gamepad.wButtons & kXInputStart) != 0;
+            if (!down) leaveArmed[pad] = true;
+            if (!down || !leaveArmed[pad]) leaveSinceMs[pad] = 0;
+            else if (!leaveSinceMs[pad]) leaveSinceMs[pad] = tNow;
+            const auto held = leaveSinceMs[pad] ? tNow - leaveSinceMs[pad] : 0;
+            owner->leavePercent = held >= 400 ? static_cast<int>(std::min<std::uint64_t>(100, held / 30)) : 0;
+            if (held < 3000) continue;
+            const auto slot = owner->slotId;
+            leaveArmed[pad] = false;
+            leaveSinceMs[pad] = 0;
+            owner->leavePercent = 0;
+            bags[slot].dirty = true;
+            save_bag(slot);
+            api->log("story_probe: START held, the player leaves");
+            request_remove(slot);
+            break;  // the list has changed
+        }
 
         const GamepadMenuEvents padMenuEv = padMenu.poll(
             padStates, padConnected, winmmPads, tNow, menu.IsOnTestingPage());
@@ -6654,7 +7036,7 @@ void run(void*) {
         const bool p1NativeAim = valid(player) && tNow < p1AimHoldUntilMs;
         if (p1NativeAim) nextCameraAttemptMs = 0;
         const bool sceneNow = !screenFadedIn ||
-            (sceneByCamera && hasGameplayView && !gameplayView && !cinematicView && !p1AimEngaged && !protDeadOrBusted);
+            (sceneByCamera && hasGameplayView && !gameplayView && !cinematicView && !p1AimEngaged && !protDeadOrBusted && !p1Down.down);
         if (!sceneNow) sceneSinceMs = 0;
         else if (!sceneSinceMs) sceneSinceMs = tNow;
         const bool sceneWas = storyScene;
@@ -6733,8 +7115,21 @@ void run(void*) {
                 }
             }
         }
-        secondView.tell_interface(p1NativeAim, !menuBlocksGameplay && hasControlPressed &&
-            A::IS_CONTROL_PRESSED(0, joaat("INPUT_SELECT_WEAPON")));
+        {
+            // Player 1's weapon wheel: the game's control, or LB held on their controller where it is known.
+            bool lbHeld = false;
+            for (std::size_t k = 0; k < kControllerSlots.size(); ++k)
+                lbHeld |= kControllerSlots[k] == primaryPad && padConnected[k] &&
+                    (padStates[k].Gamepad.wButtons & kXInputLeftShoulder) != 0;
+            if (!lbHeld) p1WheelSinceMs = 0;
+            else if (!p1WheelSinceMs) p1WheelSinceMs = tNow;
+            if (!menuBlocksGameplay && !p1NativeAim && ((lbHeld && tNow - p1WheelSinceMs >= 120) ||
+                (hasControlPressed && A::IS_CONTROL_PRESSED(0, joaat("INPUT_SELECT_WEAPON"))))) p1WheelUntilMs = tNow + 200;
+            // The game's clock stands still in its pause menu.
+            const int clock = hasGameTimer ? A::GET_GAME_TIMER() : 0;
+            if (clock != lastGameClock || !hasGameTimer) lastGameClock = clock, gameClockMs = tNow;
+            secondView.tell_interface(p1NativeAim, tNow < p1WheelUntilMs, tNow - gameClockMs >= 300);
+        }
 #ifdef TWINPORT_TEST_HOOKS
         {   static bool lastP1NativeAim = false;
             if (p1NativeAim != lastP1NativeAim) {
@@ -7222,6 +7617,67 @@ void run(void*) {
                 if (line != stockTraceLast) api->log((stockTraceLast = line).c_str());
             }
         }
+        {
+            tryRise.poll(tNow);
+            const bool fights = rules.friendlyFire && !clones.empty() && !storyScene && valid(player);
+            const bool dead = valid(player) && ((hasIsDead && A::IS_ENTITY_DEAD(player)) ||
+                                                (hasPedDead && A::IS_PED_DEAD_OR_DYING(player, true)));
+            const auto by_teammate = [&](auto&& test) {
+                return std::any_of(clones.begin(), clones.end(), [&](const CloneSlot& c) { return valid(c.actor) && test(c.actor); });
+            };
+            const int health = fights && hasHealthRead ? A::GET_ENTITY_HEALTH(player) : 0;
+            const int most = fights && hasHealthRead ? std::max(1, A::GET_ENTITY_MAX_HEALTH(player, false)) : 1;
+            if (fights && !p1Down.down && same(p1Down.ped, player) && health < p1Down.health && hasDamagedBy &&
+                by_teammate([&](Ref a) { return A::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(player, a, true, true); })) {
+                g_p1Fall.loss = std::max(g_p1Fall.loss * 0.8f, static_cast<float>(p1Down.health - health) / most);
+                A::CLEAR_ENTITY_LAST_DAMAGE_ENTITY(player);
+                if (!dead && health <= most / 5) g_p1Fall.asked = true;  // fists, a car: the next one would kill
+            }
+            if (!p1Down.down && fights && dead && hasDeathSource && hasResurrect && tryRise.allowed()) {
+                const Ref by = A::GET_PED_SOURCE_OF_DEATH(player);
+                if (valid(by) && by_teammate([&](Ref a) { return same(a, by); })) {
+                    // Killed all the same (an explosion, a hit of unknown strength): back at once, before the game
+                    // sends them to hospital.
+                    tryRise.begin(tNow);
+                    A::RESURRECT_PED(player);
+                    pendingRespawnReunite = false;
+                    drop_player_one(player, playerInVeh);
+                }
+            } else if (g_p1Fall.asked && !p1Down.down && fights && !dead) {
+                drop_player_one(player, playerInVeh);
+            }
+            g_p1Fall.asked = false;
+            if (p1Down.down) {
+                bool anyone = false, helped = false;
+                for (std::size_t i = 0; i < clones.size(); ++i) {
+                    if (clones[i].isDowned) continue;
+                    anyone = true;
+                    helped |= !cloneInVehList[i] && finite(clonePositions[i]) && finite(ppos) &&
+                        dist_sq(clonePositions[i], ppos) < coop_health::kReviveRange * coop_health::kReviveRange;
+                }
+                p1Down.percent = coop_health::revive_step(p1Down.helpMs, helped, tNow);
+                const auto age = tNow - p1Down.sinceMs;
+                if (!fights || !same(p1Down.ped, player) || p1Down.percent >= 100 ||
+                    (rules.autoRevive && age >= kAutoReviveDelayMs) || (!anyone && age >= 8000)) {
+                    raise_player_one();
+                } else if (hasDisableControl) {
+                    for (const char* control : {"INPUT_MOVE_LR", "INPUT_MOVE_UD", "INPUT_ATTACK", "INPUT_AIM", "INPUT_JUMP",
+                                                "INPUT_SPRINT", "INPUT_ENTER", "INPUT_COVER", "INPUT_DUCK", "INPUT_RELOAD",
+                                                "INPUT_SELECT_WEAPON", "INPUT_MELEE_ATTACK", "INPUT_INTERACT_LOCKON"})
+                        A::DISABLE_CONTROL_ACTION(0, joaat(control), true);
+                }
+            } else if (p1Down.safeUntilMs && tNow >= p1Down.safeUntilMs) {
+                p1Down.safeUntilMs = 0;
+                if (hasInvincible && valid(p1Down.ped) && A::DOES_ENTITY_EXIST(p1Down.ped)) A::SET_ENTITY_INVINCIBLE(p1Down.ped, false);
+            }
+            if (!p1Down.down) {
+                if (valid(player) && !p1Down.safeUntilMs) p1Down.ped = player;
+                p1Down.health = fights && hasHealthRead ? A::GET_ENTITY_HEALTH(player) : 0;
+            }
+            g_p1Fall.ped = player;
+            g_p1Fall.watch = fights && !p1Down.down && !dead && !playerInVeh && !p1Down.safeUntilMs && hasHealthRead;
+        }
+
         for (std::size_t i = 0; i < clones.size(); ++i) {
             auto& c = clones[i];
             if (storyScene) continue;  // the game plays its scene: no order to anyone
@@ -7320,9 +7776,17 @@ void run(void*) {
                 c.lastEquipTryMs = tNow;
                 const std::uint32_t bestNow = hasBestWpn ? A::GET_BEST_PED_WEAPON(c.actor, false, true) : 0;
                 const std::uint32_t curW = clone_current_weapon(c.actor, hasGetCurWpn, hasHeldWpn);
-                if (is_firearm_weapon(bestNow)) {
+                const std::uint32_t wanted = c.pendingEquipWeapon;
+                if (is_firearm_weapon(wanted) && hasHasWeapon && A::HAS_PED_GOT_WEAPON(c.actor, wanted, 0, false)) {
+                    // The one asked for has come: not the "best" of the loadout that brought it.
+                    c.lastEquippedWeapon = wanted;
+                    c.weaponIdx = 0;
+                    if (curW == wanted) c.pendingEquipUntilMs = 0;
+                    else if (hasSetWeapon) A::SET_CURRENT_PED_WEAPON(c.actor, wanted, true, 0, false, false, 4);
+                } else if (is_firearm_weapon(wanted) && hasHasWeapon && c.pendingEquipUntilMs - tNow > 1500) {
+                    // still on its way
+                } else if (is_firearm_weapon(bestNow)) {
                     c.lastEquippedWeapon = bestNow;
-                    push_unique_weapon(c.extraWeapons, bestNow);
                     if (curW != bestNow && hasSetWeapon) {
                         A::SET_CURRENT_PED_WEAPON(c.actor, bestNow, true, 0, false, false, 4);
                     } else if (curW == bestNow) {
@@ -7342,6 +7806,8 @@ void run(void*) {
                                             hasRecAmmo, hasRefill, realAmmo, scheduleSync) && scheduleSync) {
                     pendingTeamWeaponSyncAtMs = tNow + 450;
                 }
+                if (c.pickedItem) take_item(c, realAmmo);
+                loot_weapon(c, cpos, 2.0f, realAmmo);
             }
             // Periodically re-assert AI lock so ambient/traffic AI never reclaims a disguised NPC clone
             if (tNow - c.lastAiLockMs >= 1000) {
@@ -7375,6 +7841,8 @@ void run(void*) {
                 }
             }
 
+            sync_bag(c, realAmmo);
+            const bool reloadHoldsBody = tick_reload(c, tNow, inVeh);
             const InputDevice device = legacyDemo
                 ? demo_device(c.slotId, g_demoTarget, primaryPad, clones)
                 : g_demoTarget == c.slotId + 1 ? primaryPad : c.device;
@@ -7392,7 +7860,9 @@ void run(void*) {
                     !inVeh && !in.vehTogglePressed && !valid(c.targetVeh) &&
                     screenFadedIn && !protDeadOrBusted && !manualBring && !autoRespawnBring;
                 if (canOpen) {
-                    update_weapon_wheel(c, in, device, tNow, hasGetCurWpn, hasBestWpn, hasHeldWpn);
+                    const auto choice = update_weapon_wheel(c, in, device, tNow, bags[c.slotId]);
+                    if (choice.made && choice.weapon == kFirstAidItem) use_first_aid(c);
+                    else if (choice.made) equip_from_bag(c, choice.weapon);
                 } else {
                     if (c.weaponWheel.pressedAt) in.weaponCyclePressed = false;
                     c.weaponWheel = {};
@@ -7438,10 +7908,14 @@ void run(void*) {
             if (!inVeh && !in.aim && !in.fire && !valid(c.targetVeh) &&
                 ((hasInCombat && A::IS_PED_IN_COMBAT(c.actor, Ref{})) ||
                  (c.usesNpcAppearance && hasFleeing && A::IS_PED_FLEEING(c.actor)))) {
-                clear_npc_behavior(c.actor);
-                if (hasStand) A::TASK_STAND_STILL(c.actor, -1);
-                c.wasMoving = false;
-                c.wasAiming = false;
+                // Not at every tick: a protagonist the game keeps "in combat" would never take a step.
+                if (tNow - c.lastCalmMs >= 1500) {
+                    c.lastCalmMs = tNow;
+                    clear_npc_behavior(c.actor);
+                    if (hasStand && !c.wasMoving) A::TASK_STAND_STILL(c.actor, -1);
+                    c.wasMoving = false;
+                    c.wasAiming = false;
+                }
             }
 
             // Detect close-range animal / melee attack or ragdoll so the clone can break free with Square/X/B/E
@@ -7497,6 +7971,9 @@ void run(void*) {
                                                 hasRecAmmo, hasRefill, realAmmo, scheduleSync)) {
                         in.interactPressed = false;
                         if (scheduleSync) pendingTeamWeaponSyncAtMs = tNow + 450;
+                        if (c.pickedItem) take_item(c, realAmmo);
+                    } else if (loot_weapon(c, cpos, 3.2f, realAmmo)) {
+                        in.interactPressed = false;
                     }
                 }
             }
@@ -7867,10 +8344,11 @@ void run(void*) {
                 continue;
             }
 
-            if (in.weaponCyclePressed) {
+            if (in.weaponCyclePressed && !next_in_bag(c)) {
                 cycle_clone_weapon(c, c.slotId + 1, hasGiveWpnCol, hasHasWeapon, hasSetWeapon, hasGetCurWpn,
                                    hasBestWpn, hasHeldWpn);
             }
+            if (reloadHoldsBody) continue;
             // B/Circle picks up; with nothing to pick up it reloads, as RB/R1 does.
             if (in.reloadPressed || in.interactPressed) {
                 reload_clone(c, clone_effective_weapon(c, hasGetCurWpn, hasHeldWpn), tNow, hasMakeReload, hasMaxClip, realAmmo);
@@ -7951,9 +8429,15 @@ void run(void*) {
                     continue;
                 }
 
-                if (hasHeading) {
-                    float aimHdg = wrap_rad(std::atan2(-(aimPos.x - cpos.x), aimPos.y - cpos.y));
-                    A::SET_ENTITY_HEADING(c.actor, aimHdg);
+                {
+                    // Turned at once only when the aim begins far from the body: set at every tick, the heading
+                    // fights the aim task's own turn and the whole body trembles.
+                    const float aimHdg = wrap_rad(std::atan2(-(aimPos.x - cpos.x), aimPos.y - cpos.y));
+                    const Vec3 body = hasForward ? A::GET_ENTITY_FORWARD_VECTOR(c.actor) : Vec3{};
+                    const float gap = finite(body) && std::hypot(body.x, body.y) > 0.01f
+                        ? angle_diff_rad(aimHdg, wrap_rad(std::atan2(-body.x, body.y))) : 3.0f;
+                    if (hasHeading && (gap > 1.6f || (freshAim && gap > 0.6f))) A::SET_ENTITY_HEADING(c.actor, aimHdg);
+                    else if (hasDesHeading) A::SET_PED_DESIRED_HEADING(c.actor, aimHdg);
                 }
 
                 // Strafe while aiming, or hold aim stance with arms up when standing still
@@ -7966,7 +8450,7 @@ void run(void*) {
                         float mdy = camFy * in.moveFwd + camRy * in.moveRight;
                         float mlen = std::hypot(mdx, mdy);
                         if (mlen > 0.001f) { mdx /= mlen; mdy /= mlen; }
-                        go = Vec3{cpos.x + mdx * 3.0f, cpos.y + mdy * 3.0f, cpos.z};
+                        go = Vec3{cpos.x + mdx * 9.0f, cpos.y + mdy * 9.0f, cpos.z};
                         aimSpeed = 1.0f;
                     } else {
                         float adx = aimPos.x - cpos.x, ady = aimPos.y - cpos.y;
@@ -7974,14 +8458,22 @@ void run(void*) {
                         go = Vec3{cpos.x + (adx / an) * 20.0f, cpos.y + (ady / an) * 20.0f, cpos.z};
                         aimSpeed = 0.0f;
                     }
-                    const bool goMoved = (std::fabs(go.x - c.lastAimGo.x) + std::fabs(go.y - c.lastAimGo.y)) > (walking ? 1.0f : 6.0f);
-                    const float aimShift = std::fabs(aimPos.x - c.lastAimTarget.x) + std::fabs(aimPos.y - c.lastAimTarget.y) + std::fabs(aimPos.z - c.lastAimTarget.z);
-                    // Each new task raises the arms again from the start. Given at every small turn of the view, that
-                    // made the hands jump: so fewer of them, and those that follow the first keep the arms up.
+                    // Walking: another direction, or near the end of the last order. Standing: only far off.
+                    const float oldX = c.lastAimGo.x - cpos.x, oldY = c.lastAimGo.y - cpos.y;
+                    const float leftToGo = std::hypot(oldX, oldY);
+                    const float turned = angle_diff_rad(wrap_rad(std::atan2(oldY, oldX)),
+                                                        wrap_rad(std::atan2(go.y - cpos.y, go.x - cpos.x)));
+                    const bool goMoved = walking ? turned > 0.40f || leftToGo < 3.0f : false;
+                    // How far the view has turned since the arms were last told where to point. The shot goes to the
+                    // middle of the view whatever the arms do, so a few degrees can wait: each new order jerks them.
+                    const Vec3 was{c.lastAimTarget.x - cpos.x, c.lastAimTarget.y - cpos.y, c.lastAimTarget.z - cpos.z};
+                    const Vec3 is{aimPos.x - cpos.x, aimPos.y - cpos.y, aimPos.z - cpos.z};
+                    const float lengths = std::sqrt(view_hud::dot3(was, was) * view_hud::dot3(is, is));
+                    const float off = lengths > 0.01f ? std::acos(clampf(view_hud::dot3(was, is) / lengths, -1.0f, 1.0f)) : 1.0f;
                     const auto age = tNow - c.lastAimTaskMs;
-                    const bool aimMoved = aimShift > 0.6f && (age >= 220 || aimShift > 6.0f);
+                    const bool aimMoved = (off > 0.05f && age >= 350) || (off > 0.20f && age >= 160);
                     const bool reloading = tNow < c.reloadUntilMs;  // a new task would cut the reload short
-                    if (freshAim || (!reloading && (walking != c.lastAimWalking || (goMoved && age >= 220) || aimMoved || age >= 3500))) {
+                    if (freshAim || (!reloading && (walking != c.lastAimWalking || (goMoved && age >= 250) || aimMoved || age >= 6000))) {
                         A::TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD(c.actor, go, aimPos, aimSpeed, 0.5f, 0, freshAim ? 0 : 1, 0, Ref{});
                         c.lastAimTaskMs = tNow;
                         c.lastAimGo = go;
@@ -8078,7 +8570,7 @@ void run(void*) {
                     }
                     if (refresh_walk_task(c, heading, pace, tNow)) {
                         // 0.9.2: a 4.5 m goal made running/sprinting P2 brake for arrival before each refresh.
-                        const float lead = 4.5f + std::max(0.0f, pace - 1.0f) * 3.0f;
+                        const float lead = 6.0f + pace * 3.5f;  // further than 0.9 s takes them
                         const Vec3 dest{cpos.x + dx * lead, cpos.y + dy * lead, cpos.z};
                         A::TASK_GO_TO_COORD_ANY_MEANS(c.actor, dest, pace, Ref{}, false, 0, 0.0f);
                         c.lastWalkTaskMs = tNow;
@@ -8303,7 +8795,12 @@ void run(void*) {
 
                 // The player's own marker is hidden in their own view, unless they are down.
                 if (!clones.empty() || coopCam.active) {
-                    if (v.self != 0) append_head_badge(player, playerInVeh, kP1Color, "P1", gauges[0]);
+                    if (p1Down.down) {
+                        const std::string downLbl = p1Down.percent > 0
+                            ? trf("hud.reviving", "REVIVING P{0} {1}%", {"1", std::to_string(p1Down.percent)})
+                            : trf("hud.down", "P{0} DOWN", {"1"});
+                        append_head_badge(player, playerInVeh, {245, 95, 95, 245}, downLbl.c_str(), gauges[0]);
+                    } else if (v.self != 0) append_head_badge(player, playerInVeh, kP1Color, "P1", gauges[0]);
                     for (std::size_t idx = 0; idx < clones.size(); ++idx) {
                         const auto& c = clones[idx];
                         if (c.slotId >= 3) continue;
@@ -8453,31 +8950,37 @@ void run(void*) {
                 // The second player's weapon: the title draws only the first player's.
                 if (multiView && vi == 1 && clones[0].slotId < 3) {
                     const auto& c = clones[0];
-                    if (!c.weaponWheel.weapons.empty()) append_weapon_wheel(reticles, c.weaponWheel, W, H);
+                    const auto& bag = bags[c.slotId];
                     std::uint32_t weapon = 0;
-                    if (hasGetCurWpn && A::GET_CURRENT_PED_WEAPON(c.actor, shvi_p2u(&weapon), 0, false) && is_firearm_weapon(weapon)) {
+                    if (c.weaponWheel.open) {
+                        coop_wheel::append_wheel(reticles, wheel_slots(c.weaponWheel, bag, rules.unlimitedAmmo), c.weaponWheel.slot, W, H);
+                    } else if (hasGetCurWpn && A::GET_CURRENT_PED_WEAPON(c.actor, shvi_p2u(&weapon), 0, false) && is_firearm_weapon(weapon)) {
+                        const auto* known = coop_inventory::find(weapon);
+                        const auto kind = known ? known->kind : coop_inventory::Kind::Rifle;
                         const std::uint32_t ammoType = hasAmmoStock ? A::GET_PED_AMMO_TYPE_FROM_WEAPON(c.actor, weapon) : 0;
                         const int stock = ammoType ? A::GET_PED_AMMO_BY_TYPE(c.actor, ammoType) : -1;
-                        char ammo[32];
-                        if (c.clipWeapon == weapon && stock >= 0) {
-                            const int clip = realAmmo ? std::clamp(c.clipAmmoLeft, 0, stock) : c.clipAmmoLeft;
-                            std::snprintf(ammo, sizeof(ammo), "%d / %d", clip, stock);
-                        }
-                        else if (c.clipWeapon == weapon) std::snprintf(ammo, sizeof(ammo), "%d", c.clipAmmoLeft);
-                        else if (stock >= 0) std::snprintf(ammo, sizeof(ammo), "%d", stock);
-                        else ammo[0] = 0;
-                        if (ammo[0]) {
-                            using namespace shvi::ui;
-                            constexpr float width = 0.110f, rowH = 0.034f;
-                            const float left = W - 0.030f - width, top = H - 0.090f;
-                            reticles.push_back({DrawCmd::Rect, left, top, width, rowH, {4, 7, 5, 205}, {}});
-                            reticles.push_back({DrawCmd::Rect, left, top, 0.0018f, rowH, kCloneColors[c.slotId], {}});
-                            reticles.push_back({DrawCmd::Text, left + 0.006f, top + 0.006f, 0, 0, kCloneColors[c.slotId],
-                                                kCloneTags[c.slotId], 0.25f, font::Bold, Align::Left});
-                            reticles.push_back({DrawCmd::Text, left + width - 0.006f, top + 0.004f, 0, 0, {226, 248, 230, 255},
-                                                ammo, 0.32f, font::Bold, Align::Right});
+                        if (kind != coop_inventory::Kind::Melee) {
+                            int cap = hasMaxClip ? A::GET_MAX_AMMO_IN_CLIP(c.actor, weapon) : 30;
+                            if (cap <= 0 || cap > 500) cap = 30;
+                            const bool counted = !rules.unlimitedAmmo && stock >= 0;
+                            int clip = c.clipWeapon == weapon ? c.clipAmmoLeft : cap;
+                            if (counted) clip = std::clamp(clip, 0, stock);
+                            // A magazine being changed is empty until it is in.
+                            if (c.reloadStartMs && c.clipWeapon == weapon) clip = 0;
+                            coop_wheel::append_ammo(reticles, kind, std::to_string(clip), counted ? std::to_string(std::max(0, stock - clip)) : std::string{}, W);
                         }
                     }
+                    if (tNow < c.noticeUntilMs) coop_wheel::append_notice(reticles, c.notice, H, (c.noticeUntilMs - tNow) / 500.0f);
+                    if (c.leavePercent > 0) {
+                        coop_wheel::append_text(reticles, 0.5f * W, 0.12f, tr("hud.leaving", "Keep holding START to leave"), 0.34f,
+                                                coop_wheel::kWhite, shvi::ui::Align::Center);
+                        reticles.push_back({shvi::ui::DrawCmd::Rect, 0.5f * W - 0.10f, 0.165f, 0.20f, 0.007f, {10, 10, 16, 200}, {}});
+                        reticles.push_back({shvi::ui::DrawCmd::Rect, 0.5f * W - 0.10f, 0.165f, 0.002f * c.leavePercent, 0.007f, coop_wheel::kPink, {}});
+                    }
+                }
+                if (p1Down.down && vi == 0) {
+                    coop_wheel::append_text(reticles, 0.5f * W, 0.62f * H, tr("hud.p1_down", "You are down: a teammate can revive you"), 0.36f,
+                                            coop_wheel::kWhite, shvi::ui::Align::Center);
                 }
 
                 // One output per view: the window shows both pictures when split; a separate viewer

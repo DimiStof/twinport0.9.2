@@ -584,7 +584,7 @@ fn backbuffer_budget(
 ) {
     let sites = c.backbuffer_budget;
     let early = budget_now(larp_hle::settings::output_size())
-        .map(|(w, h)| ((w, h), patch_backbuffer_budget(&sites, base, w, h, None)));
+        .map(|(w, h)| ((w, h), patch_backbuffer_budget(&sites, base, w, h, split_ui_plane((w, h)))));
     // The first settings apply settles any pending resolution. Patch each
     // site once and only certify the actual output for Series S DLAA.
     larp_hle::settings::on_output(move |w, h| {
@@ -593,10 +593,14 @@ fn backbuffer_budget(
         crate::evidence::startup_output(w, h);
         let ready = match early {
             Some((size, patched)) => patched && size == (w, h),
-            None => patch_backbuffer_budget(&sites, base, w, h, ui),
+            None => patch_backbuffer_budget(&sites, base, w, h, ui.or_else(|| split_ui_plane((w, h)))),
         };
         if enlarged && ready {
             larp_hle::dlss::render_pools_ready(w, h);
+        }
+        if ui.is_none() && let Some(plane) = split_ui_plane((w, h)) {
+            tracing::info!(ready, "TwinPort: the interface on a plane of its own at 4K, for the split screen");
+            return ready.then_some(plane);
         }
         approved_ui_plane(
             ui,
@@ -605,6 +609,18 @@ fn backbuffer_budget(
             larp_ultrawide::enable_ui_plane,
         )
     });
+}
+
+/// TwinPort: at 4K the title draws its interface straight into the picture, where a split screen
+/// can only crop it. Co-op asks for the plane every other output has, to lay it out in a half
+/// (`larp_gpu::coopview`). `TWINPORT_UI_PLANE=0` leaves 4K as the title has it.
+fn split_ui_plane(output: (u32, u32)) -> Option<(u32, u32)> {
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    (output == (3840, 2160)
+        && *WANTED.get_or_init(|| {
+            std::env::var("TWINPORT_UI_PLANE").as_deref() != Ok("0") && crate::scripthook_host::asked().unwrap_or(false)
+        }))
+    .then_some((3840, 2160))
 }
 
 // Only a settled hosted target has a UI extent. The map stubs and the

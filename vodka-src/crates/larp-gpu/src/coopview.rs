@@ -108,34 +108,33 @@ pub fn set_layout(layout: u8, keep_history: bool, swap: bool) {
     );
 }
 
-/// What the script host says of the title's interface, as bits: [`AIMING`], [`MINIMAP`], [`WHEEL`].
+/// What the script host says of the title's interface, as bits: [`AIMING`], [`WHEEL`], [`MENU`].
 static INTERFACE: AtomicU8 = AtomicU8::new(0);
 /// The first player aims with the game's own crosshair.
 const AIMING: u8 = 1;
-/// The minimap is made smaller, and shown in the first player's half alone.
-const MINIMAP: u8 = 2;
 /// The first player holds the game's weapon wheel open.
 const WHEEL: u8 = 4;
+/// A menu of the title covers the screen (pause, map, settings).
+const MENU: u8 = 8;
+/// When the script host last spoke, in milliseconds since [`clock`] began, plus one (0: never).
+static TOLD: AtomicU64 = AtomicU64::new(0);
+/// Scripts stand still while the title is paused: silent for this long, its menu is taken as open.
+const SILENCE_MS: u64 = 350;
+
+fn clock() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
 
 pub fn set_interface(bits: u8) {
     INTERFACE.store(bits, Ordering::Relaxed);
+    TOLD.store(clock() + 1, Ordering::Relaxed);
 }
 
-/// The minimap: its part of the interface from the bottom left corner (width and height), and the
-/// size it is shown at. `TWINPORT_MINIMAP` as three percentages (`21,34,60`) changes them.
-fn minimap() -> [f32; 3] {
-    static MAP: OnceLock<[f32; 3]> = OnceLock::new();
-    *MAP.get_or_init(|| {
-        std::env::var("TWINPORT_MINIMAP")
-            .ok()
-            .and_then(|v| {
-                let n: Vec<f32> = v.split(',').filter_map(|p| p.trim().parse().ok()).collect();
-                <[f32; 3]>::try_from(n).ok()
-            })
-            .filter(|n| n.iter().all(|p| (1.0..=100.0).contains(p)))
-            .unwrap_or([21.0, 34.0, 60.0])
-            .map(|p| p / 100.0)
-    })
+fn interface() -> u8 {
+    let told = TOLD.load(Ordering::Relaxed);
+    let silent = told != 0 && clock() + 1 > told + SILENCE_MS;
+    INTERFACE.load(Ordering::Relaxed) | if silent { MENU } else { 0 }
 }
 
 /// A rectangle: its corner and its size.
@@ -170,49 +169,63 @@ struct Piece {
     clip: Rect,
 }
 
-/// Where a cropped split draws the title's interface, made for the whole picture. Most of it stays
-/// where it is. While the first player aims, its middle (the crosshair) goes to the middle of that
-/// player's half, where the scene's centre is, not to the line between the halves. The minimap goes,
-/// smaller, to the bottom left of that half. The weapon wheel is made to fit the first player's half.
+/// Where a cropped split draws the title's interface, which is the first player's: all of it in their
+/// half, made smaller to fit, and none in the other. As they play, it is drawn in two parts, the one at
+/// the top of the screen (or its left) along that edge of the half, the rest along the other, so the
+/// minimap, the prompts and the ammunition keep to the corners of a half of another shape. A menu is
+/// drawn in one piece, in the middle, and so is the weapon wheel, larger: its sides are empty. While
+/// the player aims, the middle (the crosshair) is at full size over the middle of the half, where the
+/// scene's centre is.
 fn interface_pieces(view: u8, bits: u8, band: D3D12_BOX, [x, y]: [u32; 2], full: [u32; 2]) -> Vec<Piece> {
-    let [width, height] = full;
+    if view == SECOND {
+        return Vec::new();
+    }
     let half = [band.right - band.left, band.bottom - band.top];
     let shown: Rect = ([x, y], half);
-    let scaled = |scale: f32| full.map(|n| (n as f32 * scale).round().max(1.0) as u32);
-    if bits & WHEEL != 0 && view != SECOND {
+    let fit = (half[0] as f32 / full[0] as f32).min(half[1] as f32 / full[1] as f32);
+    let sized = |scale: f32| full.map(|n| (n as f32 * scale).round().max(1.0) as u32);
+    if bits & (MENU | WHEEL) != 0 {
         // The middle 70% of the interface's width holds the wheel.
-        let size = scaled((half[0] as f32 / (0.7 * width as f32)).min(half[1] as f32 / height as f32));
+        let wheel = (half[0] as f32 / (0.7 * full[0] as f32)).min(half[1] as f32 / full[1] as f32);
+        let size = sized(if bits & MENU != 0 { fit } else { wheel });
         let at = [0, 1].map(|i| ([x, y][i] + half[i] / 2) as i32 - size[i] as i32 / 2);
         return vec![Piece { at, size, clip: shown }];
     }
-    let mut base = if bits & WHEEL != 0 { Vec::new() } else { vec![shown] };
-    let mut pieces = Vec::new();
-    if bits & AIMING != 0 && bits & WHEEL == 0 {
-        let side = (height / 5).min(half[0]).min(half[1]);
+    let size = sized(fit);
+    // The part along the first edge: help texts and what is told at the top of the screen; side by side
+    // of a top and bottom split, the left half.
+    let along = if half[1] - size[1].min(half[1]) >= half[0] - size[0].min(half[0]) { 1 } else { 0 };
+    let first = (size[along] as f32 * if along == 1 { 0.3 } else { 0.5 }) as u32;
+    let room = half[along].saturating_sub(size[along]);
+    let mut clip = [([x, y], size), ([x, y], size)];
+    clip[0].1[along] = first;
+    clip[1].0[along] += room + first;
+    clip[1].1[along] = size[along] - first;
+    let mut at = [[x as i32, y as i32]; 2];
+    at[1][along] += room as i32;
+    let mut out = Vec::new();
+    let mut cross = None;
+    if bits & AIMING != 0 {
+        let side = (full[1] / 5).min(half[0]).min(half[1]);
         let around = |cx: u32, cy: u32| -> Rect { ([cx.saturating_sub(side / 2), cy.saturating_sub(side / 2)], [side, side]) };
-        base = without(&base, around(width / 2, height / 2));
-        if view != SECOND {
-            let cross = around(x + half[0] / 2, y + half[1] / 2);
-            base = without(&base, cross);
-            pieces.push(Piece { at: [x as i32 - band.left as i32, y as i32 - band.top as i32], size: full, clip: cross });
+        cross = Some(around(x + half[0] / 2, y + half[1] / 2));
+        // The small crosshair where the smaller interface has its middle.
+        let small = (side as f32 * fit) as u32;
+        for i in 0..2 {
+            let centre = [at[i][0] as u32 + size[0] / 2, at[i][1] as u32 + size[1] / 2];
+            let hole: Rect = ([centre[0] - small / 2, centre[1] - small / 2], [small, small]);
+            for clip in without(&without(&[clip[i]], hole), cross.unwrap_or(hole)) {
+                out.push(Piece { at: at[i], size, clip });
+            }
+        }
+    } else {
+        for i in 0..2 {
+            out.push(Piece { at: at[i], size, clip: clip[i] });
         }
     }
-    if bits & MINIMAP != 0 {
-        let [w, h, scale] = minimap();
-        let part = [(width as f32 * w) as u32, (height as f32 * h) as u32];
-        base = without(&base, ([0, height - part[1]], part));
-        let size = scaled(scale);
-        let clip = part.map(|n| (n as f32 * scale) as u32);
-        let clip = [clip[0].min(half[0]), clip[1].min(half[1])];
-        let bottom = y + half[1];
-        // It is centred on the first player: only their half shows it.
-        if view != SECOND {
-            pieces.push(Piece { at: [x as i32, bottom as i32 - size[1] as i32], size, clip: ([x, bottom - clip[1]], clip) });
-        }
+    if let Some(clip) = cross {
+        out.push(Piece { at: [x as i32 - band.left as i32, y as i32 - band.top as i32], size: full, clip });
     }
-    // What stays goes first: the pieces moved are laid over it.
-    let mut out: Vec<Piece> = base.into_iter().map(|clip| Piece { at: [0, 0], size: full, clip }).collect();
-    out.append(&mut pieces);
     out
 }
 
@@ -1128,7 +1141,7 @@ pub(crate) fn record_split(
             let pieces = if whole(layout) {
                 vec![Piece { at: [x as i32, y as i32], size: half, clip: ([x, y], half) }]
             } else {
-                interface_pieces(view, INTERFACE.load(Ordering::Relaxed), band, [x, y], full)
+                interface_pieces(view, interface(), band, [x, y], full)
             };
             for plane in planes {
                 for p in &pieces {
@@ -1651,60 +1664,56 @@ mod tests {
     }
 
     #[test]
-    fn the_crosshair_is_in_the_middle_of_the_first_players_half() {
-        for (layout, centre) in [(SIDE_BY_SIDE, [480, 540]), (TOP_BOTTOM, [960, 270])] {
-            for view in [MAIN, SECOND] {
-                let (band, at) = split_region(view, layout, 1920, 1080);
-                let pieces = interface_pieces(view, AIMING, band, at, [1920, 1080]);
-                // No half crosshair on the line between the halves.
-                assert_eq!(interface_at(&pieces, 959, 539), None);
-                assert_eq!(interface_at(&pieces, 960, 540), None);
-                if view == MAIN {
-                    assert_eq!(interface_at(&pieces, centre[0], centre[1]), Some([960, 540]));
-                    assert_eq!(interface_at(&pieces, 5, 5), Some([5, 5]));
-                } else {
-                    assert_eq!(interface_at(&pieces, 1915, 1075), Some([1915, 1075]));
+    fn all_of_the_interface_is_in_the_first_players_half_and_none_in_the_other() {
+        for full @ [w, h] in [[1920, 1080], [3840, 2160]] {
+            for layout in [SIDE_BY_SIDE, TOP_BOTTOM] {
+                let (band, [x, y]) = split_region(MAIN, layout, w, h);
+                let half = [band.right - band.left, band.bottom - band.top];
+                for bits in [0, AIMING, WHEEL, MENU, MENU | WHEEL | AIMING] {
+                    let pieces = interface_pieces(MAIN, bits, band, [x, y], full);
+                    for p in &pieces {
+                        let ([l, t], [w, h]) = p.clip;
+                        assert!(l >= x && t >= y && l + w <= x + half[0] && t + h <= y + half[1]);
+                    }
+                    let (other, at) = split_region(SECOND, layout, w, h);
+                    assert!(interface_pieces(SECOND, bits, other, at, full).is_empty());
                 }
-                let plain = interface_pieces(view, 0, band, at, [1920, 1080]);
-                assert_eq!((plain.len(), plain[0].at, plain[0].size), (1, [0, 0], [1920, 1080]));
-            }
-        }
-    }
-
-    #[test]
-    fn the_minimap_is_smaller_and_in_the_first_players_half() {
-        for layout in [SIDE_BY_SIDE, TOP_BOTTOM] {
-            for view in [MAIN, SECOND] {
-                let (band, [x, y]) = split_region(view, layout, 1920, 1080);
-                let bottom = (y + band.bottom - band.top) as i32;
-                let pieces = interface_pieces(view, MINIMAP | AIMING, band, [x, y], [1920, 1080]);
-                // 60 pixels from the corner show what is 100 pixels from it.
-                if view == MAIN {
-                    let [mx, my] = interface_at(&pieces, x as i32 + 60, bottom - 60).unwrap();
-                    assert!((99..=101).contains(&mx) && (979..=981).contains(&my), "{mx} {my}");
-                }
-                assert!(view == MAIN || pieces.iter().all(|p| p.size == [1920, 1080]));
-                // The one at full size is gone; nothing is drawn out of the half.
-                if layout == SIDE_BY_SIDE && view == MAIN {
-                    assert_eq!(interface_at(&pieces, 380, 1070), None);
-                }
-                for p in &pieces {
-                    let ([l, t], [w, h]) = p.clip;
-                    assert!(l >= x && t >= y && l + w <= x + band.right - band.left && t + h <= y + band.bottom - band.top);
+                // As they play: each corner of the interface in that corner of the half, and nothing lost.
+                let pieces = interface_pieces(MAIN, 0, band, [x, y], full);
+                let area: u32 = pieces.iter().map(|p| p.clip.1[0] * p.clip.1[1]).sum();
+                assert_eq!(area, pieces[0].size[0] * pieces[0].size[1]);
+                let [r, b] = [(x + half[0]) as i32 - 1, (y + half[1]) as i32 - 1];
+                for (px, py, ix, iy) in [(0, 0, 0, 0), (r, 0, 1919, 0), (0, b, 0, 1079), (r, b, 1919, 1079)] {
+                    let [gx, gy] = interface_at(&pieces, px, py).unwrap();
+                    assert!((gx - ix).abs() <= 2 && (gy - iy).abs() <= 2, "{layout} {px} {py}: {gx} {gy}");
                 }
             }
         }
     }
 
     #[test]
-    fn the_weapon_wheel_fits_the_first_players_half() {
+    fn the_crosshair_menus_and_wheel_are_in_the_middle_of_the_first_players_half() {
         for (layout, centre) in [(SIDE_BY_SIDE, [480, 540]), (TOP_BOTTOM, [960, 270])] {
             let (band, at) = split_region(MAIN, layout, 1920, 1080);
-            let pieces = interface_pieces(MAIN, WHEEL | MINIMAP, band, at, [1920, 1080]);
-            let [cx, cy] = interface_at(&pieces, centre[0], centre[1]).unwrap();
-            assert!((958..=962).contains(&cx) && (538..=542).contains(&cy));
-            let (band, at) = split_region(SECOND, layout, 1920, 1080);
-            assert!(interface_pieces(SECOND, WHEEL | MINIMAP, band, at, [1920, 1080]).is_empty());
+            for bits in [AIMING, WHEEL, MENU, MENU | AIMING] {
+                let pieces = interface_pieces(MAIN, bits, band, at, [1920, 1080]);
+                let [cx, cy] = interface_at(&pieces, centre[0], centre[1]).unwrap();
+                assert!((958..=962).contains(&cx) && (538..=542).contains(&cy), "{layout} {bits}: {cx} {cy}");
+            }
+            // One crosshair: no piece but the one at full size shows the middle.
+            let aiming = interface_pieces(MAIN, AIMING, band, at, [1920, 1080]);
+            let small = |p: &&Piece| {
+                let ([l, t], [w, h]) = p.clip;
+                let [mx, my] = [p.at[0] + p.size[0] as i32 / 2, p.at[1] + p.size[1] as i32 / 2];
+                mx >= l as i32 && my >= t as i32 && mx < (l + w) as i32 && my < (t + h) as i32
+            };
+            assert_eq!(aiming.iter().filter(small).count(), 1);
+            // A menu is whole: its corners are shown.
+            let menu = interface_pieces(MAIN, MENU, band, at, [1920, 1080]);
+            let (left, top) = (menu[0].at[0], menu[0].at[1]);
+            assert_eq!(interface_at(&menu, left, top), Some([0, 0]));
+            let end = [left + menu[0].size[0] as i32 - 1, top + menu[0].size[1] as i32 - 1];
+            assert!(interface_at(&menu, end[0], end[1]).is_some());
         }
     }
 

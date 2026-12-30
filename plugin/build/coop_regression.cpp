@@ -117,7 +117,60 @@ static void test_driver_stability() {
     expect(!driver.lastForwardSpeed, "A stale sample cannot authorize reverse.");
 }
 
+// The bags of players 2 to 4, their wheel, and what puts player 1 on the ground.
+static void test_inventory() {
+    using namespace coop_inventory;
+    Bag bag;
+    expect(bag.add(0x298D4E30u, 45) && !bag.add(0x298D4E30u, 45) && bag.entry(0x298D4E30u)->ammo == 90,
+           "The same weapon found again adds its ammunition.");
+    bag.add(0x5875B5DCu, 5000);
+    bag.firstAid = 2;
+    bag.held = 0x5875B5DCu;
+    const Bag back = parse("p2.lucia", serialize(bag));
+    expect(back.weapons.size() == 2 && back.weapons[0].ammo == 90 && back.weapons[1].ammo == kMaxAmmo &&
+           back.firstAid == 2 && back.held == 0x5875B5DCu && !back.dirty, "A bag comes back from its file as it was.");
+    const Bag bad = parse("p2.lucia", "aid:99 held:12345678 DEADBEEF:5 rubbish : 298D4E30:-7 298D4E30:9");
+    expect(bad.firstAid == kMaxFirstAid && bad.weapons.size() == 1 && bad.weapons[0].ammo == 0 && !bad.held,
+           "A damaged file gives nothing unknown.");
+    for (const auto& w : kWeapons) {
+        const auto* brought = bringable(w.hash);
+        expect(brought && brought->loadout, "Every weapon has one a loadout can bring.");
+        for (const auto& lo : kCloneLoadouts)
+            expect(!w.loadout || lo.loadoutHash != w.loadout || lo.fallbackWeaponHash == w.hash, "A loadout is given for the weapon it brings.");
+    }
+    expect(coop_wheel::slot_at(0, 1) == 0 && coop_wheel::slot_at(1, 0) == 2 && coop_wheel::slot_at(0, -1) == 4 &&
+           coop_wheel::slot_at(-1, 0) == 6, "The stick points at the slot in its direction.");
+
+    CloneSlot player2;
+    CloneInput in;
+    const auto step = [&](bool held, float right, float up, bool next, std::uint64_t now) {
+        in = {};
+        in.weaponCycleHeld = held;
+        in.aimRight = right, in.aimUp = up;
+        in.reloadPressed = next;
+        return update_weapon_wheel(player2, in, InputDevice::Pad1, now, bag);
+    };
+    step(false, 0, 0, false, 1000);
+    step(true, 0, 0, false, 1020);
+    expect(!step(false, 0, 0, false, 1100).made && in.weaponCyclePressed, "A tap goes to the next weapon.");
+    for (std::uint64_t t = 1200; t <= 1500; t += 20) step(true, 0, 0, false, t);
+    expect(player2.weaponWheel.open && player2.weaponWheel.selected() == bag.held, "The wheel opens on the weapon in hand.");
+    step(true, 1, -1, false, 1520);  // rifles: the fourth slot
+    expect(player2.weaponWheel.selected() == 0x298D4E30u && in.aimRight == 0, "The right stick chooses, and does not turn the view.");
+    const auto choice = step(false, 0, 0, false, 1540);
+    expect(choice.made && choice.weapon == 0x298D4E30u && !player2.weaponWheel.open, "Letting go takes the weapon.");
+    shvi::ui::DrawList drawn;
+    coop_wheel::append_wheel(drawn, wheel_slots(player2.weaponWheel, bag, false), 3, 1.0f, 2.0f);
+    for (const auto& d : drawn)
+        expect(d.x >= -0.001f && d.x + d.w <= 1.001f && d.y >= -0.001f && d.y + d.h <= 2.001f, "The wheel stays in its player's half.");
+
+    expect(line_meets_body({0, 0, 1}, {0, 40, 1}, {0, 10, 1}) == 1 && line_meets_body({0, 0, 1.7f}, {0, 40, 1.7f}, {0, 10, 1}) == 2 &&
+           line_meets_body({0, 0, 1}, {0, 40, 1}, {1, 10, 1}) == 0 && line_meets_body({0, 0, 1}, {0, 40, 1}, {0, -10, 1}) == 0 &&
+           line_meets_body({0, 0, 1}, {0, 10, 5}, {0, 10, 1}) == 0, "A line meets the body, the head, or passes it.");
+}
+
 int main() {
+    test_inventory();
     test_driver_stability();
     {
         DriverOrbit orbit;

@@ -172,15 +172,15 @@ pub extern "C" fn vodka_coop_split_layout(layout: u32, keep_history: u32) {
     larp_hle::coopview::set_layout(u8::try_from(layout).unwrap_or(u8::MAX), keep_history & 1 != 0, keep_history & 2 != 0);
 }
 
-/// How the split shows the title's interface, at each change: bit 0 the first player aims, bit 1
-/// a smaller minimap in the first player's half, bit 2 the first player's weapon wheel is open.
+/// How the split shows the title's interface, at each tick (their end means a pause): bit 0 the first
+/// player aims, bit 2 their weapon wheel is open, bit 3 a menu of the title covers the screen.
 #[unsafe(no_mangle)]
 pub extern "C" fn vodka_coop_interface(bits: u32) {
     larp_hle::coopview::set_interface(bits as u8);
 }
 
 /// Co-op asked for this run: `VICTORY_SCRIPTHOOK`, else the runner's own name.
-fn asked() -> anyhow::Result<bool> {
+pub(crate) fn asked() -> anyhow::Result<bool> {
     Ok(match std::env::var_os("VICTORY_SCRIPTHOOK") {
         Some(value) => value == "1",
         None => std::env::current_exe()?
