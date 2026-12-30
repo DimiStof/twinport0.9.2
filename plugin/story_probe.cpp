@@ -3490,6 +3490,84 @@ std::vector<Ref> world_entities(std::uint32_t kind) {
     return out;
 }
 
+// A step on the game that may freeze it: noted in a file before it is taken, and again once the game has gone on
+// for a while. A start that finds a step begun and never finished knows it froze the game, and leaves it out.
+// Deleting the file gives it another chance.
+class Trial {
+public:
+    explicit Trial(const char* name) : name_(name) {}
+    bool allowed() {
+        if (!loaded_) {
+            loaded_ = true;
+            const auto root = coop_input::PackageRoot();
+            if (!root.empty()) path_ = root / (std::string("trial-") + name_ + ".txt");
+            std::string word;
+            if (std::ifstream in{path_}; in) in >> word;
+            done_ = word == "ok";
+            blocked_ = word == "trying" || word == "off";
+            if (word == "trying") write("off");
+            if (blocked_) say("left out: the game froze on it before (delete its trial file to try again)");
+        }
+        return !blocked_;
+    }
+    void begin(std::uint64_t now) {
+        if (done_ || sinceMs_) return;
+        sinceMs_ = now;
+        write("trying");
+        say("tried for the first time");
+    }
+    void poll(std::uint64_t now) {
+        if (done_ || !sinceMs_ || now - sinceMs_ < 6000) return;
+        done_ = true;
+        write("ok");
+        say("works");
+    }
+    bool settled() const { return done_ || !sinceMs_; }
+
+private:
+    void write(const char* word) {
+        if (path_.empty()) return;
+        std::ofstream(path_, std::ios::trunc) << word;
+    }
+    void say(const char* what) {
+        char line[160];
+        std::snprintf(line, sizeof(line), "story_probe: step '%s' %s", name_, what);
+        shvi::api()->log(line);
+    }
+    const char* name_;
+    std::filesystem::path path_;
+    bool loaded_ = false, blocked_ = false, done_ = false;
+    std::uint64_t sinceMs_ = 0;
+};
+
+// The items lying in the world, looked for a few objects at each tick: a city holds thousands of objects, and
+// asking the game about all of them at once stops it for longer than the time between two looks.
+class PickupScan {
+public:
+    const std::vector<Ref>& items() const { return found_; }
+    void step() {
+        if (at_ >= objects_.size()) {
+            found_ = std::move(next_);
+            next_.clear();
+            objects_ = world_entities(SHVI_ENTITY_OBJECT);
+            at_ = 0;
+        }
+        const std::size_t end = std::min(objects_.size(), at_ + 120);
+        for (; at_ < end; ++at_) {
+            const Ref o = objects_[at_];
+            if (valid(o) && A::DOES_ENTITY_EXIST(o) && A::DOES_PICKUP_OBJECT_EXIST(o)) {
+                next_.push_back(o);
+                if (std::none_of(found_.begin(), found_.end(), [&](Ref f) { return same(f, o); })) found_.push_back(o);
+            }
+        }
+    }
+
+private:
+    std::vector<Ref> objects_, found_, next_;
+    std::size_t at_ = 0;
+};
+PickupScan g_pickups;
+
 bool try_clone_ground_pickup(CloneSlot& c, std::size_t cloneNumber, Vec3 cpos, Ref player, Vec3 ppos,
                              std::vector<CloneSlot>& clones, bool shareWithTeam, std::uint64_t now,
                              bool hasPickupObjExist, bool hasIsAttached, bool hasDeleteObj,
@@ -3500,10 +3578,8 @@ bool try_clone_ground_pickup(CloneSlot& c, std::size_t cloneNumber, Vec3 cpos, R
     if (now - c.lastPickupCheckMs < 250) return false;
     c.lastPickupCheckMs = now;
 
-    // Every object of the world, not only the first 128: a busy street holds many more, and the item at the
-    // player's feet was rarely among those.
-    std::vector<Ref> objects = world_entities(SHVI_ENTITY_PICKUP);
-    for (const Ref obj : world_entities(SHVI_ENTITY_OBJECT)) objects.push_back(obj);
+    // Among every object of the world, not only the first 128.
+    const std::vector<Ref> objects = g_pickups.items();
     Ref bestObj{};
     float bestDist = 2.2f;
     for (const Ref obj : objects) {
@@ -4471,7 +4547,6 @@ void run(void*) {
     const auto release_actor = [&](const CloneSlot& clone, bool recreate) {
         removals.push_back({clone, recreate, false, false, now_ms() + 12000});
     };
-    const bool hasPlayerSwitch = has("IS_PLAYER_SWITCH_IN_PROGRESS");
     const bool hasSpeechBond = has("_PED_APPLY_SPEECH_RELATIONSHIP") && has("_PED_REMOVE_SPEECH_RELATIONSHIP");
     const bool hasTalkLook = has("SET_PED_CAN_USE_AUTO_CONVERSATION_LOOKAT");
     const bool hasFreeze = has("FREEZE_ENTITY_POSITION");
@@ -4749,7 +4824,12 @@ void run(void*) {
     // The story shows a scene of its own (a cutscene, a change of protagonist, a black screen): one whole
     // picture, and nobody but the game moves the actors.
     bool storyScene = false;
-    std::uint64_t sceneSinceMs = 0;
+    std::uint64_t sceneSinceMs = 0, sceneCountMs = 0;
+    int sceneChanges = 0;
+    bool sceneByCamera = true;
+    // Taken one after the other, the next only once the game has gone on after the last.
+    Trial tryPartner{"real-partner"}, tryTalk{"partner-talk"};
+    std::uint64_t togetherSinceMs = 0;
     // Player 1 and the real second protagonist play together: the game's own "partners in free roam" speech
     // relationship is on for both, as its script does, so they talk to each other.
     Ref partnerA{}, partnerB{};
@@ -5692,6 +5772,9 @@ void run(void*) {
             }
         }
 
+        tryPartner.poll(tNow);
+        tryTalk.poll(tNow);
+        if (wantReal && !tryPartner.allowed()) wantReal.reset();
         if (wantReal && !storySwap && !storyScene) {
             const std::size_t slot = *wantReal;
             wantReal.reset();
@@ -5721,6 +5804,7 @@ void run(void*) {
                 StorySwap swap{slot, target->actor, Ref{}, other, false, home, protagonist_model_name(target->independentModel), 0, tNow};
                 swap.borrowed = true;
                 swap.wasVisible = !hasIsVisible || A::IS_ENTITY_VISIBLE(other);
+                tryPartner.begin(tNow);
                 if (hasFreeze) A::FREEZE_ENTITY_POSITION(other, false);
                 if (hasSetVisible) A::SET_ENTITY_VISIBLE(other, true);
                 A::SET_ENTITY_COORDS(other, Vec3{at.x + 1.2f, at.y, at.z}, false, false, false, false, -1.0f);
@@ -6552,14 +6636,19 @@ void run(void*) {
         if (p1AimEngaged) p1AimHoldUntilMs = tNow + 350;
         const bool p1NativeAim = valid(player) && tNow < p1AimHoldUntilMs;
         if (p1NativeAim) nextCameraAttemptMs = 0;
-        const bool switching = hasPlayerSwitch && A::IS_PLAYER_SWITCH_IN_PROGRESS();
-        const bool sceneNow = !screenFadedIn || switching ||
-            (hasGameplayView && !gameplayView && !cinematicView && !p1AimEngaged && !protDeadOrBusted);
+        const bool sceneNow = !screenFadedIn ||
+            (sceneByCamera && hasGameplayView && !gameplayView && !cinematicView && !p1AimEngaged && !protDeadOrBusted);
         if (!sceneNow) sceneSinceMs = 0;
         else if (!sceneSinceMs) sceneSinceMs = tNow;
         const bool sceneWas = storyScene;
         storyScene = sceneNow && tNow - sceneSinceMs >= 250;
         if (storyScene != sceneWas) {
+            // On and off again and again: the split itself is taken for a scene. Then only black screens count.
+            if (tNow - sceneCountMs > 6000) sceneCountMs = tNow, sceneChanges = 0;
+            if (++sceneChanges > 6 && sceneByCamera) {
+                sceneByCamera = false;
+                api->log("story_probe: scene cameras cannot be told from the split here, left out");
+            }
             api->log(storyScene ? "story_probe: story scene, one picture and the game's actors" : "story_probe: story scene over, split again");
             for (auto& c : clones) {
                 // A copy would stand beside the real one in the scene.
@@ -6581,7 +6670,11 @@ void run(void*) {
             const auto partner = std::find_if(clones.begin(), clones.end(), [](const CloneSlot& c) { return c.borrowed && !c.isDowned; });
             const Ref a = partner != clones.end() ? player : Ref{}, b = partner != clones.end() ? partner->actor : Ref{};
             constexpr std::uint32_t kPartners = 0x08B0B06Au;  // partnerfreeroam
-            if (hasSpeechBond && (!same(a, partnerA) || !same(b, partnerB))) {
+            if (!valid(b)) togetherSinceMs = 0;
+            else if (!togetherSinceMs) togetherSinceMs = tNow;
+            const bool ready = !valid(b) || (tNow - togetherSinceMs >= 3000 && tryPartner.settled() && tryTalk.allowed());
+            if (hasSpeechBond && ready && (!same(a, partnerA) || !same(b, partnerB))) {
+                if (valid(b)) tryTalk.begin(tNow);
                 for (const Ref old : {partnerA, partnerB})
                     if (valid(old) && A::DOES_ENTITY_EXIST(old)) A::_PED_REMOVE_SPEECH_RELATIONSHIP(old, kPartners);
                 for (const Ref now : {a, b}) {
@@ -7112,6 +7205,7 @@ void run(void*) {
                 if (line != stockTraceLast) api->log((stockTraceLast = line).c_str());
             }
         }
+        if (!storyScene && hasPickupObjExist) g_pickups.step();
         for (std::size_t i = 0; i < clones.size(); ++i) {
             auto& c = clones[i];
             if (storyScene) continue;  // the game plays its scene: no order to anyone
