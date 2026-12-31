@@ -137,6 +137,57 @@ fn interface() -> u8 {
     INTERFACE.load(Ordering::Relaxed) | if silent { MENU } else { 0 }
 }
 
+/// The title is paused: its scripts, which speak at each tick, have been silent.
+pub fn title_silent() -> bool {
+    let told = TOLD.load(Ordering::Relaxed);
+    told != 0 && clock() + 1 > told + SILENCE_MS
+}
+
+/// The size of the first player's minimap, in percent of what the split gives it (50 to 150).
+static MAP_SCALE: AtomicU8 = AtomicU8::new(100);
+
+pub fn set_map_scale(percent: u32) {
+    MAP_SCALE.store(percent.clamp(50, 150) as u8, Ordering::Relaxed);
+}
+
+/// The light's history kept per view, a test from the menu (`exposure_lux`).
+pub fn split_lux(on: bool) {
+    crate::exposure_lux::ask(on);
+}
+
+/// The corner of the interface that holds the minimap: from its left edge and its bottom, in parts of its size.
+const MAP_PART: [f32; 2] = [0.23, 0.32];
+
+/// The pieces with the minimap's corner at `percent` of its size, still in the corner of the half `shown`.
+fn scale_map(pieces: Vec<Piece>, percent: u8, shown: Rect) -> Vec<Piece> {
+    let inside = |p: &Piece, x: i32, y: i32| {
+        let ([l, t], [w, h]) = p.clip;
+        x >= l as i32 && y >= t as i32 && x < (l + w) as i32 && y < (t + h) as i32
+    };
+    // The piece that shows the bottom left of the interface.
+    let found = pieces.iter().find(|p| inside(p, p.at[0], p.at[1] + p.size[1] as i32 - 1));
+    let Some(from) = found.filter(|p| percent != 100 && p.at[0] >= 0 && p.at[1] >= 0) else { return pieces };
+    let scale = f32::from(percent) / 100.0;
+    let bottom = from.at[1] + from.size[1] as i32;
+    let left = from.at[0] as u32;
+    let size = from.size.map(|n| (n as f32 * scale).round().max(1.0) as u32);
+    let at = [from.at[0], bottom - size[1] as i32];
+    let corner = |size: [u32; 2]| -> Rect {
+        let w = ((size[0] as f32 * MAP_PART[0]) as u32).min(shown.1[0]);
+        let h = ((size[1] as f32 * MAP_PART[1]) as u32).min(shown.1[1]).min(bottom as u32);
+        ([left, bottom as u32 - h], [w, h])
+    };
+    let (old, new) = (corner(from.size), corner(size));
+    let mut out = Vec::new();
+    for p in pieces {
+        for clip in without(&without(&[p.clip], old), new) {
+            out.push(Piece { at: p.at, size: p.size, clip });
+        }
+    }
+    out.push(Piece { at, size, clip: new });
+    out
+}
+
 /// A rectangle: its corner and its size.
 type Rect = ([u32; 2], [u32; 2]);
 
@@ -399,6 +450,12 @@ struct Twin {
     bytes: u64,
 }
 
+#[derive(Clone, Copy)]
+struct Pair {
+    members: [usize; 2],
+    last: [Option<usize>; 2],
+}
+
 struct Twins {
     by_host: std::collections::HashMap<usize, Twin>,
     bytes: u64,
@@ -410,6 +467,8 @@ struct Twins {
     /// that wrote it, and that did not.
     wrote: std::collections::HashMap<usize, [[u32; 2]; 2]>,
     routed: u64,
+    /// Per shape: the two members of its ping-pong pair, once seen, and the one each view wrote last.
+    pairs: std::collections::HashMap<(u64, u32, i32), Pair>,
 }
 
 /// Compute submissions made while a swap was due: they ran on the view that
@@ -487,13 +546,14 @@ pub(crate) fn plan_swap(host: &crate::host::Host, from: u8, to: u8) -> Swap {
         logged: Default::default(),
         wrote: Default::default(),
         routed: 0,
+        pairs: Default::default(),
     });
     let mut swap = Swap { saves: Vec::new(), restores: Vec::new(), gone: Vec::new() };
     let mut seen = std::collections::HashSet::with_capacity(live.len());
     let first = twins.swaps == 0;
     let mut shapes: std::collections::BTreeMap<(bool, u64, u32, i32), u32> = Default::default();
     // Routed shapes: (shape, key, title object, locked to view 0, to view 1).
-    let mut routed: Vec<((u64, u32, i32), usize, usize, bool, bool)> = Vec::new();
+    let mut routed: Vec<((u64, u32, i32), usize, usize, bool, bool, bool)> = Vec::new();
     for (this, pooled, texture) in live {
         // SAFETY: a plain query on a live resource.
         let desc = unsafe { texture.texture.GetDesc() };
@@ -525,7 +585,7 @@ pub(crate) fn plan_swap(host: &crate::host::Host, from: u8, to: u8) -> Swap {
             w[from][usize::from(!wrote)] = w[from][usize::from(!wrote)].saturating_add(1);
             w[from][usize::from(wrote)] = 0;
             let locked = |v: usize| w[v][0] >= ROUTE_STREAK && w[1 - v][1] >= ROUTE_STREAK;
-            routed.push(((desc.Width, desc.Height, desc.Format.0), key, this, locked(0), locked(1)));
+            routed.push(((desc.Width, desc.Height, desc.Format.0), key, this, locked(0), locked(1), wrote));
         }
         seen.insert(key);
         if let Some(t) = twins.by_host.get(&key)
@@ -564,31 +624,57 @@ pub(crate) fn plan_swap(host: &crate::host::Host, from: u8, to: u8) -> Swap {
             swap.restores.push((texture, back.clone()));
         }
     }
-    // A ping-pong pair under A/B cadence: the title writes one member on
-    // view 0's frames, the other on view 1's, and reads the other member as
-    // the previous result. Each view's previous result goes to the member it
-    // reads: the restores of the two members are exchanged.
+    // A ping-pong pair: the title writes one member at each frame and reads the other as the previous
+    // result, by turns that owe nothing to which view is drawn. Following the turns (one member always
+    // written by the same view) held in fewer than half of the frames at a real frame rate (31 December
+    // 2026), and the light jumped each time. Both members are given the last result of the view that
+    // begins instead: whichever is read, it is its own.
     let mut shapes_routed: Vec<(u64, u32, i32)> = routed.iter().map(|r| r.0).collect();
     shapes_routed.sort_unstable();
     shapes_routed.dedup();
     for shape in shapes_routed {
         let of: Vec<_> = routed.iter().filter(|r| r.0 == shape).collect();
         let (zero, one): (Vec<_>, Vec<_>) = (of.iter().filter(|r| r.3).collect(), of.iter().filter(|r| r.4).collect());
-        let ([a], [b]) = (zero.as_slice(), one.as_slice()) else { continue };
-        let at = |key: usize| swap.restores.iter().position(|(live, _)| std::sync::Arc::as_ptr(live) as usize == key);
-        if let (Some(l), Some(r)) = (at(a.1), at(b.1)) {
-            let left = swap.restores[l].1.clone();
-            swap.restores[l].1 = swap.restores[r].1.clone();
-            swap.restores[r].1 = left;
-            twins.routed += 1;
-            if twins.routed.is_power_of_two() {
-                tracing::info!(
-                    from, to, routes = twins.routed,
-                    shape = format_args!("{}x{} f{}", shape.0, shape.1, shape.2),
-                    view0 = format_args!("{:#x}", a.2), view1 = format_args!("{:#x}", b.2),
-                    "TwinPort views: ping-pong history routed to each view (TWINPORT_ROUTE_PAIRS)"
-                );
+        if let ([a], [b]) = (zero.as_slice(), one.as_slice()) {
+            let mut members = [a.1, b.1];
+            members.sort_unstable();
+            if twins.pairs.get(&shape).is_none_or(|p| p.members != members) {
+                tracing::info!(shape = format_args!("{}x{} f{}", shape.0, shape.1, shape.2), "TwinPort views: ping-pong pair known");
+                twins.pairs.insert(shape, Pair { members, last: [None; 2] });
             }
+        }
+        let Some(pair) = twins.pairs.get_mut(&shape) else { continue };
+        if !pair.members.iter().all(|m| of.iter().any(|r| r.1 == *m)) {
+            twins.pairs.remove(&shape);
+            continue;
+        }
+        let mut wrote = pair.members.iter().filter(|m| of.iter().any(|r| r.1 == **m && r.5));
+        // Both written: that view had several frames in a row, and both members are its own.
+        pair.last[from] = match (wrote.next(), wrote.next()) {
+            (Some(one), None) => Some(*one),
+            (None, _) => pair.last[from],
+            _ => None,
+        };
+        let Some(source) = pair.last[to]
+            .and_then(|key| twins.by_host.get(&key))
+            .filter(|t| t.held[to])
+            .and_then(|t| t.views[to].clone())
+        else {
+            continue;
+        };
+        let members = pair.members;
+        for (live, back) in &mut swap.restores {
+            if members.contains(&(std::sync::Arc::as_ptr(live) as usize)) {
+                *back = source.clone();
+            }
+        }
+        twins.routed += 1;
+        if twins.routed.is_power_of_two() {
+            tracing::info!(
+                from, to, routes = twins.routed, swaps = twins.swaps,
+                shape = format_args!("{}x{} f{}", shape.0, shape.1, shape.2),
+                "TwinPort views: each view's last result given back to it (TWINPORT_ROUTE_PAIRS)"
+            );
         }
     }
     twins.wrote.retain(|key, _| seen.contains(key));
@@ -1141,7 +1227,13 @@ pub(crate) fn record_split(
             let pieces = if whole(layout) {
                 vec![Piece { at: [x as i32, y as i32], size: half, clip: ([x, y], half) }]
             } else {
-                interface_pieces(view, interface(), band, [x, y], full)
+                let bits = interface();
+                let pieces = interface_pieces(view, bits, band, [x, y], full);
+                if bits & (MENU | WHEEL) == 0 {
+                    scale_map(pieces, MAP_SCALE.load(Ordering::Relaxed), ([x, y], half))
+                } else {
+                    pieces
+                }
             };
             for plane in planes {
                 for p in &pieces {
@@ -1687,6 +1779,31 @@ mod tests {
                     let [gx, gy] = interface_at(&pieces, px, py).unwrap();
                     assert!((gx - ix).abs() <= 2 && (gy - iy).abs() <= 2, "{layout} {px} {py}: {gx} {gy}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn the_minimap_grows_and_shrinks_in_its_corner() {
+        for layout in [SIDE_BY_SIDE, TOP_BOTTOM] {
+            for (bits, percent) in [(0, 50), (0, 150), (AIMING, 50), (AIMING, 150)] {
+                let (band, [x, y]) = split_region(MAIN, layout, 1920, 1080);
+                let half = [band.right - band.left, band.bottom - band.top];
+                let before = interface_pieces(MAIN, bits, band, [x, y], [1920, 1080]);
+                let small = before.iter().find(|p| p.at[1] > 0 || layout == TOP_BOTTOM).unwrap().size;
+                let pieces = scale_map(before, percent, ([x, y], half));
+                for p in &pieces {
+                    let ([l, t], [w, h]) = p.clip;
+                    assert!(l >= x && t >= y && l + w <= x + half[0] && t + h <= y + half[1]);
+                }
+                let map = pieces.last().unwrap();
+                assert_eq!(map.size[0], (small[0] as f32 * f32::from(percent) / 100.0).round() as u32);
+                let b = (y + half[1]) as i32 - 1;
+                let [gx, gy] = interface_at(&pieces, 0, b).unwrap();
+                assert!(gx <= 2 && gy >= 1075, "{layout} {percent}: {gx} {gy}");
+                // The other corners stay as they were.
+                let [gx, gy] = interface_at(&pieces, (x + half[0]) as i32 - 1, y as i32).unwrap_or([1919, 0]);
+                assert!(gx >= 1915 && gy <= 4);
             }
         }
     }

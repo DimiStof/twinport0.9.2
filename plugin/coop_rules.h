@@ -7,6 +7,7 @@
 #include "coop_health.h"
 #include "twinport_i18n.h"
 
+#include <cstdlib>
 #include <string>
 
 namespace coop_rules {
@@ -23,10 +24,14 @@ struct Rules {
     coop_aim::Mode aimMode = coop_aim::Mode::Auto;  // players 2 to 4
     int audioFrom = 2;      // the sound in split screen: 0 player 1, 1 player 2, 2 both
     bool realGuns = false;  // the game's own Jason or Lucia as player 2 may be given found guns: it replaces theirs
+    int mapScale = 100;     // both players' maps in split screen, percent
+    bool rideRecentre = false;  // player 2's camera goes back behind their car by itself
+    bool steadyLight = false;   // a test: the light's history kept per player (the runner's exposure_lux)
     bool operator==(const Rules& o) const {
         return friendlyFire == o.friendlyFire && unlimitedAmmo == o.unlimitedAmmo && autoRevive == o.autoRevive &&
                markers == o.markers && healthBars == o.healthBars && dynamicCamera == o.dynamicCamera &&
-               cameraStyle == o.cameraStyle && aimMode == o.aimMode && audioFrom == o.audioFrom && realGuns == o.realGuns;
+               cameraStyle == o.cameraStyle && aimMode == o.aimMode && audioFrom == o.audioFrom && realGuns == o.realGuns && mapScale == o.mapScale &&
+               rideRecentre == o.rideRecentre && steadyLight == o.steadyLight;
     }
 };
 
@@ -57,6 +62,9 @@ inline Rules parse(const std::string& text) {
         if (get("camera_style") == kCameraStyles[i]) rules.cameraStyle = i;
     for (int i = 0; i < 3; ++i)
         if (get("audio_from") == kAudioFrom[i]) rules.audioFrom = i;
+    if (const int scale = std::atoi(get("map_scale").c_str()); scale >= 50 && scale <= 150) rules.mapScale = scale;
+    rules.rideRecentre = parse_switch(get("car_camera_recentres"), rules.rideRecentre);
+    rules.steadyLight = parse_switch(get("steady_light"), rules.steadyLight);
     rules.realGuns = parse_switch(get("real_characters_take_guns"), rules.realGuns);
     for (int i = 0; i < 3; ++i) {
         if (get("aim_assist") == coop_aim::kLegacyKeys[i]) rules.aimMode = static_cast<coop_aim::Mode>(i);
@@ -76,6 +84,9 @@ inline std::string serialize(const Rules& rules) {
            "dynamic_camera = " + on(rules.dynamicCamera) + "\n" +
            "camera_style = " + kCameraStyles[rules.cameraStyle] + "\n" +
            "audio_from = " + kAudioFrom[rules.audioFrom] + "\n" +
+           "map_scale = " + std::to_string(rules.mapScale) + "\n" +
+           "car_camera_recentres = " + on(rules.rideRecentre) + "\n" +
+           "steady_light = " + on(rules.steadyLight) + "\n" +
            "real_characters_take_guns = " + on(rules.realGuns) + "\n" +
            "aim_mode = " + coop_aim::kModeKeys[static_cast<int>(rules.aimMode)] + "\n";
 }

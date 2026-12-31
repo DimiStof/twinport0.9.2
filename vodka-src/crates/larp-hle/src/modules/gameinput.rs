@@ -113,6 +113,11 @@ pub(crate) fn protagonist_uses_keyboard() -> bool {
     coop_input::Route::accepts_keyboard(coop_input::route())
 }
 
+/// The player on the pad `slot` pauses the title (TwinPort).
+pub fn coop_pause(slot: u32) {
+    coop_input::pause(slot);
+}
+
 pub fn prepare_local_coop_input() -> bool {
     coop_input::active()
 }

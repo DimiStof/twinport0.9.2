@@ -41,6 +41,8 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/EXPORT:vodka_coop_split_layout");
         println!("cargo:rustc-link-arg-bins=/EXPORT:vodka_coop_interface");
         println!("cargo:rustc-link-arg-bins=/EXPORT:vodka_coop_listener");
+        println!("cargo:rustc-link-arg-bins=/EXPORT:vodka_coop_options");
+        println!("cargo:rustc-link-arg-bins=/EXPORT:vodka_coop_pause");
     }
     replacements();
     build_id();

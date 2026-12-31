@@ -43,7 +43,17 @@ fn count(what: usize) {
 /// and not shown to be safe on VODKA 0.9.2 (it makes the two queues wait for each other).
 pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("TWINPORT_SPLIT_LUX").as_deref() == Ok("1"))
+    ASKED.load(std::sync::atomic::Ordering::Relaxed)
+        || *ENABLED.get_or_init(|| std::env::var("TWINPORT_SPLIT_LUX").as_deref() == Ok("1"))
+}
+
+/// Asked for in the co-op menu, as a test.
+static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn ask(on: bool) {
+    if ASKED.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
+        tracing::info!(on, "TwinPort lux: the light's history per player");
+    }
 }
 
 #[derive(Clone)]

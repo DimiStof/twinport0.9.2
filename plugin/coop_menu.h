@@ -21,7 +21,7 @@ enum class Operation {
     CopyWeaponsToClone, CopyWeaponsToAll, CycleCloneWeapon, SetCloneWeapon,
     ToggleClonePickups, ToggleSharePickups, CameraStyle, ToggleMarkers,
     ToggleFriendlyFire, ToggleAmmo, ToggleRevive, CycleHealthBars, CycleAimMode, SwapSplit,
-    CycleAudio, ToggleRealGuns
+    CycleAudio, ToggleRealGuns, SetMapScale, ToggleRideRecentre, ToggleSteadyLight
 };
 enum class SlotState { Empty, Creating, Active, Failed, Removing };
 
@@ -98,6 +98,8 @@ struct View {
     int aimMode = 2;     // coop_aim::Mode: free, assisted, auto
     int audioFrom = 2;   // the sound: 0 player 1, 1 player 2, 2 both
     bool realGuns = false;
+    int mapScale = 100;
+    bool rideRecentre = false, steadyLight = false;
     int splitLayout = 0; // 0 one picture, 1 top and bottom, 2 side by side
     std::string language;
     int languageGeneration = 0;
@@ -105,7 +107,8 @@ struct View {
         return languageGeneration == other.languageGeneration && language == other.language &&
             friendlyFire == other.friendlyFire && unlimitedAmmo == other.unlimitedAmmo &&
             autoRevive == other.autoRevive && healthBars == other.healthBars && aimMode == other.aimMode &&
-            splitLayout == other.splitLayout && audioFrom == other.audioFrom && realGuns == other.realGuns &&
+            splitLayout == other.splitLayout && audioFrom == other.audioFrom && realGuns == other.realGuns && mapScale == other.mapScale &&
+            rideRecentre == other.rideRecentre && steadyLight == other.steadyLight &&
             protagonist == other.protagonist && protagonistDevices == other.protagonistDevices &&
             clones == other.clones && hasClones == other.hasClones &&
             cameraAvailable == other.cameraAvailable && cameraSelected == other.cameraSelected &&
@@ -191,6 +194,16 @@ public:
                 .Tag(view.audioFrom == 0 ? tr("menu.audio.p1", "Player 1") : view.audioFrom == 1 ? tr("menu.audio.p2", "Player 2")
                                                                               : tr("menu.audio.both", "Both"), kStatus)
                 .Hint(tr("menu.audio.hint", "In split screen: whose place in the world the sound is heard from"));
+            mapScale_ = view.mapScale;
+            camera.Int(tr("menu.map_scale", "Map size"), &mapScale_, 50, 150, 5, [this] {
+                command_ = Command{Operation::SetMapScale, static_cast<std::size_t>(mapScale_)};
+            }).Hint(tr("menu.map_scale.hint", "Left / Right: the size of both players' maps, from 50% to 150%"));
+            Button(camera, tr("menu.ride_recentre", "Player 2's car camera turns back"), {Operation::ToggleRideRecentre})
+                .Tag(onOff(view.rideRecentre), onTag(view.rideRecentre))
+                .Hint(tr("menu.ride_recentre.hint", "On: goes behind the car when the stick is left alone. Off: stays where it was put"));
+            Button(camera, tr("menu.steady_light", "Steadier light (test)"), {Operation::ToggleSteadyLight})
+                .Tag(onOff(view.steadyLight), onTag(view.steadyLight))
+                .Hint(tr("menu.steady_light.hint", "If the light still flickers: keeps one more part of it per player. May cost some speed"));
         } else if (view.cameraAvailable) {
             Button(camera, tr("menu.camera.dynamic", "Dynamic camera"), {Operation::Camera})
                 .Tag(onOff(view.cameraSelected), onTag(view.cameraSelected))
@@ -450,6 +463,17 @@ public:
             if (item.kind == Item::Submenu) {
                 text(">", right, centerY, style.itemScale, font::Regular,
                      selected ? white : muted, Align::Right);
+            }
+            if (item.kind == Item::Int && item.ival) {
+                // A slider: its track, what is behind the knob, the knob and the value.
+                const float value = static_cast<float>(*item.ival - item.imin) / std::max(1, item.imax - item.imin);
+                constexpr float wide = 0.085f;
+                const float x = valueRight - 0.045f - wide;
+                rounded(x, centerY - 0.003f, wide, 0.006f, 0.003f, kTagMuted);
+                rounded(x, centerY - 0.003f, std::max(0.004f, wide * value), 0.006f, 0.003f, accent);
+                rounded(x + wide * value - 0.004f, centerY - 0.0095f, 0.008f, 0.019f, 0.004f, selected ? white : muted);
+                text(std::to_string(*item.ival) + "%", valueRight, centerY, style.tagScale, font::Regular, white, Align::Right);
+                labelRight = x - 0.010f;
             }
             if (!item.tag.empty()) {
                 const bool warm = item.tagColor == kTagActive || item.tagColor == kTagOn;
@@ -786,6 +810,7 @@ private:
     static constexpr shvi::ui::Color kTagOn{10, 58, 26, 240};
     static constexpr shvi::ui::Color kTagMuted{22, 28, 24, 238};
     std::vector<int> testingPath_;
+    int mapScale_ = 100;
     std::vector<Icon> rootIcons_;
     std::optional<View> view_;
     std::unique_ptr<shvi::ui::Menu> menu_;

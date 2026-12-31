@@ -169,8 +169,20 @@ static void test_inventory() {
     for (const auto& d : drawn)
         expect(d.x >= -0.001f && d.x + d.w <= 2.001f && d.y >= -0.001f && d.y + d.h <= 1.001f, "Nor out of a wide half.");
     coop_rules::Rules rules;
+    expect(coop_rules::parse("map_scale = 900").mapScale == 100 && coop_rules::parse("").mapScale == 100, "A map size out of its range is not taken.");
+    for (const float scale : {0.5f, 1.0f, 1.5f}) {
+        coop_wheel::MapView map;
+        map.roads.push_back({-1.0f, -0.1f, 2.0f, 0.2f});
+        map.marks.push_back({9.0f, -9.0f, coop_wheel::kWhite});
+        drawn.clear();
+        const float top = coop_wheel::append_map(drawn, map, 2.0f, scale);
+        for (const auto& d : drawn)
+            expect(d.x >= 0.0f && d.x + d.w <= 0.031f + 0.20f * scale && d.y >= top - 0.001f && d.y + d.h <= 2.0f, "The map stays in its frame.");
+    }
     rules.audioFrom = 1;
     rules.realGuns = true;
+    rules.mapScale = 145;
+    rules.rideRecentre = rules.steadyLight = true;
     expect(coop_rules::parse(coop_rules::serialize(rules)) == rules, "The sound and found guns choices are kept.");
 
     expect(line_meets_body({0, 0, 1}, {0, 40, 1}, {0, 10, 1}) == 1 && line_meets_body({0, 0, 1.7f}, {0, 40, 1.7f}, {0, 10, 1}) == 2 &&

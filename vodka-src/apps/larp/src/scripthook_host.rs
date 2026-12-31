@@ -192,6 +192,21 @@ pub extern "C" fn vodka_coop_interface(bits: u32) -> u32 {
     wheel.map_or(0, |open| 1 + u32::from(open))
 }
 
+/// Choices of the co-op menu for the picture: the first player's minimap in percent of its size, and as
+/// bits: 0 the light's history kept per player (a test).
+#[unsafe(no_mangle)]
+pub extern "C" fn vodka_coop_options(map_percent: u32, bits: u32) {
+    larp_hle::coopview::set_map_scale(map_percent);
+    larp_hle::coopview::split_lux(bits & 1 != 0);
+}
+
+/// The player on the pad `slot` (0 to 3) has tapped Start: the title pauses, and takes their pad too
+/// until it goes on.
+#[unsafe(no_mangle)]
+pub extern "C" fn vodka_coop_pause(slot: u32) {
+    larp_hle::modules::gameinput::coop_pause(slot);
+}
+
 /// Whose ears the title's sound is heard with, at each tick of a split: `mode` 0 the title's own (its
 /// scene camera, which goes from one player to the other), 1 the first player, 2 the second; `positions`
 /// is the first player's camera then the second's, three numbers each (`hooks::listener`).

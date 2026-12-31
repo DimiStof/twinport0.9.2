@@ -278,9 +278,44 @@ inline void append_ammo(DrawList& out, coop_inventory::Kind kind, const std::str
 }
 
 // A few words at the left of the picture, as the game tells what was picked up.
+// A player's own map: places from -1 to 1 round them, x east and y north.
+struct MapView {
+    struct Road { float x, y, w, h; };
+    struct Mark { float x, y; Color color; };
+    std::vector<Road> roads;
+    std::vector<Mark> marks;  // held at the edge when outside
+    float headX = 0, headY = 1;
+};
+
+// At the bottom left; answers its top edge.
+inline float append_map(DrawList& out, const MapView& map, float h, float scale) {
+    const float w = 0.20f * scale, tall = 0.24f * scale, left = 0.030f, top = h - 0.040f - tall;
+    // One length on both axes: the width shows the whole reach.
+    const float ux = 0.5f * w, uy = ux * kAspect, cx = left + 0.5f * w, cy = top + 0.5f * tall;
+    const auto rect = [&](float x0, float y0, float x1, float y1, Color c) {
+        x0 = std::max(x0, left), y0 = std::max(y0, top), x1 = std::min(x1, left + w), y1 = std::min(y1, top + tall);
+        if (x1 > x0 && y1 > y0) out.push_back({DrawCmd::Rect, x0, y0, x1 - x0, y1 - y0, c, {}});
+    };
+    rect(left, top, left + w, top + tall, {22, 26, 34, 205});
+    for (const auto& r : map.roads)
+        rect(cx + r.x * ux, cy - (r.y + r.h) * uy, cx + (r.x + r.w) * ux, cy - r.y * uy, {150, 156, 168, 230});
+    const float mx = 0.0042f, my = mx * kAspect;
+    for (const auto& m : map.marks) {
+        const float x = std::clamp(cx + m.x * ux, left + mx, left + w - mx), y = std::clamp(cy - m.y * uy, top + my, top + tall - my);
+        rect(x - mx, y - my, x + mx, y + my, {0, 0, 0, 220});
+        rect(x - 0.72f * mx, y - 0.72f * my, x + 0.72f * mx, y + 0.72f * my, m.color);
+    }
+    // The player, and a trail of points the way they face.
+    for (int k = 4; k >= 0; --k) {
+        const float s = (k ? 0.5f - 0.08f * k : 1.0f) * mx, x = cx + map.headX * 0.0048f * k, y = cy - map.headY * 0.0048f * k * kAspect;
+        rect(x - s, y - s * kAspect, x + s, y + s * kAspect, kWhite);
+    }
+    return top;
+}
+
 // What the interaction button does here, at the bottom right as the game's own: the words, then the button.
 inline void append_prompt(DrawList& out, const std::string& button, const std::string& text, float w, float h) {
-    const float right = w - 0.030f, y = h - 0.095f, key = 0.0235f;
+    const float right = w - 0.030f, y = h - 0.095f, key = 0.0235f;  // "Y" or "L1"
     const float width = shvi::ui::TextWidth(text, 0.36f, font::Bold, shvi::ui::Style{});
     out.push_back({DrawCmd::Rect, right - key - width - 0.024f, y, width + key + 0.030f, 0.046f, {8, 8, 14, 170}, {}});
     out.push_back({DrawCmd::Rect, right - key, y + 0.004f, key, 0.038f, {240, 240, 245, 255}, {}});
