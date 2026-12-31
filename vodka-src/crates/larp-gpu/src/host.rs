@@ -23966,7 +23966,11 @@ impl Host {
             .collect();
         // The scene plane sets the presentation size. Overlay planes, including
         // the Series S 4K UI, are sampled at that size when composed.
-        let size @ [width, height] = [desc.Width as u32, desc.Height];
+        let frame_size = [desc.Width as u32, desc.Height];
+        crate::coopview::frame_presented(frame_size);
+        let split = crate::coopview::split();
+        let whole = split.is_some_and(|(_, layout)| crate::coopview::whole(layout));
+        let size @ [width, height] = crate::coopview::picture(split, frame_size);
         if width == 0 || height == 0 {
             return None;
         }
