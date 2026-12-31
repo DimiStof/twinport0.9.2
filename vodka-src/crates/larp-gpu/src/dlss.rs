@@ -1132,6 +1132,9 @@ struct Context {
     fsr: Option<crate::fsr::Context>,
     /// Made for XeSS: the runtime's side ([`crate::xess`]).
     xess: Option<crate::xess::Context>,
+    second_feature: Mutex<FeatureSlot>,
+    second_fsr: OnceLock<crate::fsr::Context>,
+    second_xess: OnceLock<crate::xess::Context>,
 }
 
 /// Since the start: features made and released, the detour's answers that
@@ -1292,6 +1295,9 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         output: Arc::default(),
         fsr,
         xess,
+        second_feature: Mutex::default(),
+        second_fsr: OnceLock::new(),
+        second_xess: OnceLock::new(),
     };
     tracing::info!(
         upscaler = name(upscaler),
@@ -2697,6 +2703,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
         frame_ms,
     );
     let second = crate::coopview::rendering() == crate::coopview::SECOND;
+    let feature_slot = if second { &ctx.second_feature } else { &ctx.feature };
     if let Some(fsr) = &ctx.fsr {
         let fsr = if second { ctx.second_fsr.get_or_init(|| fsr.second()) } else { fsr };
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
@@ -3052,7 +3059,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
         if evaluated_reset.is_none() {
             let last_rr = ctx.output.last(epoch);
             if let Some(last) = last_rr {
-                let sr_resident = ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).feature.is_some();
+                let sr_resident = feature_slot.lock().unwrap_or_else(|e| e.into_inner()).feature.is_some();
                 let present = crate::queue::presented();
                 if last.can_hold(u64::from(rr_hold_frames()), dispatch, present, out as usize, epoch, crate::rr::ready(), sr_resident) {
                     crate::rrraw::state::boot_shown(list, upscale, crate::rrraw::state::Outcome::Held);
@@ -3072,7 +3079,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
             // fresh picture into the same target as NGX, keeping RR history
             // untouched and sharing sharpening and frame generation below.
             if last_rr.is_some() && crate::rr::menu_frame()
-                && ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).feature.is_none()
+                && feature_slot.lock().unwrap_or_else(|e| e.into_inner()).feature.is_none()
                 && let Some(color) = color_res.as_ref()
             {
                 // SAFETY: the list holds the colour input throughout dispatch.
@@ -3096,7 +3103,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
             if !crate::rr::ready() && release_idle(&ctx.rr_feature, |_| true) {
                 crate::rr::release_guides();
             }
-            let (feature, made) = ensure_feature(ngx, ctx, &ctx.feature, raw, request);
+            let (feature, made) = ensure_feature(ngx, ctx, feature_slot, raw, request);
             let Some(feature) = feature else {
                 if made {
                     state.after_foreign(list);
@@ -3700,6 +3707,9 @@ mod tests {
             output: Default::default(),
             fsr: None,
             xess: None,
+            second_feature: Mutex::default(),
+            second_fsr: OnceLock::new(),
+            second_xess: OnceLock::new(),
         };
         let sr = feature_request(Console::SeriesX, None, render, output, true)
             .for_sr(ngx.preset, ngx.without_fp8);

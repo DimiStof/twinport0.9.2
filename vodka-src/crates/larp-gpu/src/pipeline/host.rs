@@ -2556,7 +2556,6 @@ impl HostPipeline {
                 root,
                 pso_unk,
                 root_unk,
-                partial: bound.last().is_some_and(|s| crate::coopview::partial_program(&s.shader.hash)),
                 stages: bound,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
@@ -2618,6 +2617,7 @@ impl HostPipeline {
             crate::host::name(&pso, || format!("{shaders:?}"));
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
+            let partial = bound.last().is_some_and(|s| crate::coopview::partial_program(&s.shader.hash));
             return Some(HostPipeline {
                 bind_trace: BindTrace::new(name),
                 compute: false,
@@ -2639,6 +2639,7 @@ impl HostPipeline {
                 card_name: std::sync::OnceLock::new(),
                 group_base: None,
                 group_corner: None,
+                partial,
             });
         }
 

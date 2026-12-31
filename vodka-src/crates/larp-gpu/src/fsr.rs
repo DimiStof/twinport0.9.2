@@ -186,11 +186,20 @@ pub(crate) struct Context {
     runtime: Option<Arc<Runtime>>,
     /// A reset the title asked that no dispatch has recorded yet ([`Context::reset_for`]).
     pending_reset: AtomicBool,
+    made_for: (u32, [u32; 2], [u32; 2], Option<u32>),
 }
 
 impl Context {
-    fn new(runtime: Option<Arc<Runtime>>) -> Context {
-        Context { runtime, pending_reset: AtomicBool::new(false) }
+    fn new(runtime: Option<Arc<Runtime>>, made_for: (u32, [u32; 2], [u32; 2], Option<u32>)) -> Context {
+        Context { runtime, pending_reset: AtomicBool::new(false), made_for }
+    }
+
+    pub(crate) fn second(&self) -> Self {
+        if self.runtime.is_some() {
+            make(self.made_for).0
+        } else {
+            Self::new(None, self.made_for)
+        }
     }
 
     /// The reset a dispatch records: the title's, or one it asked before
@@ -279,23 +288,22 @@ fn make(made_for: (u32, [u32; 2], [u32; 2], Option<u32>)) -> (Context, u32) {
             "FSR: the title's upscaler context was not made: {why}; its dispatches record nothing and the output keeps \
              what it had"
         );
-        (Context::new(None), if result == ffx::OK { ffx::ERROR } else { result })
+        (Context::new(None, made_for), if result == ffx::OK { ffx::ERROR } else { result })
     };
     let Some(api) = ffx::api() else { return refused("no FidelityFX runtime", ffx::ERROR) };
     if ffx::device_removed() {
         return refused("the host device is removed", ffx::ERROR);
     }
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
-    let version = title_version(desc);
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
     if version.is_some() {
         backend.header.next = &mut version_desc.header;
     }
     let mut create = CreateUpscale {
         header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
-        flags: title.flags,
-        max_render: title.max_render,
-        max_upscale: title.max_upscale,
+        flags,
+        max_render,
+        max_upscale,
         message: Some(message as Message),
     };
     let mut context: ffx::Context = std::ptr::null_mut();
@@ -317,16 +325,16 @@ fn make(made_for: (u32, [u32; 2], [u32; 2], Option<u32>)) -> (Context, u32) {
     CREATED.fetch_add(1, Relaxed);
     let running = ffx::provider(&mut context);
     tracing::info!(
-        flags = format_args!("{:#x}", title.flags),
-        max_render = format_args!("{}x{}", title.max_render[0], title.max_render[1]),
-        max_upscale = format_args!("{}x{}", title.max_upscale[0], title.max_upscale[1]),
+        flags = format_args!("{flags:#x}"),
+        max_render = format_args!("{}x{}", max_render[0], max_render[1]),
+        max_upscale = format_args!("{}x{}", max_upscale[0], max_upscale[1]),
         headers = version.map_or("none".to_owned(), |v| format!("{}.{}.{}", v >> 22, (v >> 12) & 0x3FF, v & 0xFFF)),
         runs = running.as_deref().unwrap_or("?"),
         "FSR: the title's upscaler context made"
     );
     *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = running;
     let upscaler = Upscaler { handle: context, gap: false };
-    (Context::new(Some(Arc::new(Runtime { context: Mutex::new(upscaler) }))), ffx::OK)
+    (Context::new(Some(Arc::new(Runtime { context: Mutex::new(upscaler) })), made_for), ffx::OK)
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -651,7 +659,7 @@ mod dispatch_tests {
 
     #[test]
     fn a_reset_waits_for_a_dispatch_that_records_it() {
-        let ctx = Context::new(None);
+        let ctx = Context::new(None, (0, [0; 2], [0; 2], None));
         assert!(!ctx.reset_for(false));
         // Asked, then a dispatch that records nothing or fails.
         assert!(ctx.reset_for(true));

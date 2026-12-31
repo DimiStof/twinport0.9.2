@@ -23353,6 +23353,7 @@ impl Meter {
             card_copies: inline_card_copies(),
             card_barriers: inline_card_barriers(),
             logged: now,
+            frames_since_log: 0,
             presented: None,
             intervals: Vec::new(),
             gate: Default::default(),

@@ -1795,6 +1795,10 @@ impl Drop for PresentFrame {
     }
 }
 
+pub(crate) fn present_finish(frame: PresentFrame) {
+    drop(frame);
+}
+
 /// The log's line of what was counted since the last, while the mode is on.
 pub(crate) fn line() {
     if !ACTIVE.load(Relaxed) {
