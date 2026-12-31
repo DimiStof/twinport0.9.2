@@ -3393,7 +3393,43 @@ impl Hub {
         HOST_PLAYSTATION.store(ps_slots.contains(&true), Ordering::Relaxed);
         let other = pads.iter().zip(&ps_slots).any(|(pad, ps)| pad.is_some() && !ps);
         HOST_OTHER_PAD.store(other, Ordering::Relaxed);
-        auto.sample_into(mode, &pads, &ps_slots, reports, playstation::pads_into);
+        let coop_hid = mode != playstation::Mode::Off && coop_input::active() && !ps_slots.contains(&true);
+        let mut combined_sources = [None; PADS];
+        let mut slot_is_ps = ps_slots;
+        let mut menu_ids = host_ids.map(u64::from);
+        let route = if coop_hid {
+            reports.clear();
+            playstation::pads_into(reports);
+            if mode == playstation::Mode::Auto {
+                auto.own_hid.retain(&pads, reports, Instant::now());
+            }
+            let (combined, sources) = auto.coop_slots.sample(&pads, reports);
+            let generations = auto.driver_rumble.sample(sources, host_ids.map(u64::from));
+            let route = coop_input::exchange(&combined, &generations);
+            if route.is_some() {
+                pads = combined;
+                combined_sources = sources;
+                reports.clear();
+                slot_is_ps = sources.map(|source| match source {
+                    Some(MotorTarget::Host(i)) => ps_slots[i],
+                    Some(MotorTarget::Hid(_)) => true,
+                    None => false,
+                });
+                menu_ids = sources.map(|source| match source {
+                    Some(MotorTarget::Host(i)) => u64::from(host_ids[i]),
+                    Some(MotorTarget::Hid(id)) => id,
+                    None => 0,
+                });
+            } else if mode == playstation::Mode::Auto {
+                auto.route(&pads, reports.first_mut());
+            }
+            route
+        } else {
+            auto.sample_into(mode, &pads, &ps_slots, reports, playstation::pads_into);
+            let sources = std::array::from_fn(|i| pads[i].map(|_| MotorTarget::Host(i)));
+            let generations = auto.driver_rumble.sample(sources, host_ids.map(u64::from));
+            coop_input::exchange(&pads, &generations)
+        };
         // The targets are made here and set once, below: the rumble thread
         // never sees Auto's pick before the pad in hand is followed.
         if mode == playstation::Mode::Native {
@@ -3403,8 +3439,25 @@ impl Hub {
                 tracing::info!(active, "native PlayStation input");
             }
         }
-        auto.motor_targets(mode, &pads, reports, targets);
-        let activity = host_activity(&pads, &ps_slots);
+        match route {
+            None => auto.motor_targets(mode, &pads, reports, targets),
+            Some(route) => {
+                targets.clear();
+                if let coop_input::Route::Controller(slot) = route
+                    && pads[slot].is_some()
+                {
+                    targets.push(combined_sources[slot].unwrap_or(MotorTarget::Host(slot)));
+                }
+                if focused && !matches!(route, coop_input::Route::Muted) {
+                    let driver = auto.driver_rumble.destination(
+                        coop_input::driver_rumble_request(),
+                        coop_input::rumble_tick() as u32,
+                        Instant::now(),
+                    );
+                    append_driver_motor(targets, driver);
+                }
+            }
+        }
         let mut hid = reports.first().copied();
         let hid_ps_pad = hid.map(|(_, pad)| pad);
         // The prompts follow a pad newly pressed or moved, not one held.
@@ -3414,8 +3467,24 @@ impl Hub {
         }
         let connected = pads;
         let physical_zero = pads[0];
-        pads[0] = scripted;
-        let activity = select_host_pads(mode, &mut pads, activity, hid_ps_pad);
+        let routed_hid = matches!(route, Some(coop_input::Route::Controller(i))
+            if matches!(combined_sources[i], Some(MotorTarget::Hid(_))));
+        let (activity, host_pad) = if let Some(route) = route {
+            let is_ps = matches!(route, coop_input::Route::Controller(slot) if slot_is_ps[slot]);
+            if coop_hid {
+                menu_ids = match route {
+                    coop_input::Route::Controller(slot) => [menu_ids[slot], 0, 0, 0],
+                    _ => [0; PADS],
+                };
+            }
+            route.apply(&mut pads);
+            (host_activity(&pads, &[is_ps, false, false, false]), merged(&pads))
+        } else {
+            let activity = host_activity(&pads, &ps_slots);
+            pads[0] = scripted;
+            let activity = select_host_pads(mode, &mut pads, activity, hid_ps_pad);
+            (activity, joined_input(mode, &pads, hid_ps_pad))
+        };
         if let Some(input) = activity {
             menumouse::on_pad_activity();
             if !HOST_PAD_USED.load(Ordering::Relaxed) {
@@ -3424,7 +3493,7 @@ impl Hub {
             }
         }
         // Only the pad in hand vibrates, from this poll on.
-        follow_pad_in_use(targets, last_input(), &connected, &ps_slots, reports.first().map(|&(id, _)| id));
+        follow_pad_in_use(targets, last_input(), &connected, &slot_is_ps, reports.first().map(|&(id, _)| id));
         // Publish once and reuse the old buffer on the next poll.
         std::mem::swap(&mut *lock(&self.motor_targets), targets);
         stats::host_pads(&pads, now());
