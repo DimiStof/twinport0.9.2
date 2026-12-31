@@ -184,16 +184,29 @@ impl Drop for Runtime {
 /// The FSR side of a context the title made: the runtime's, if it made one.
 pub(crate) struct Context {
     runtime: Option<Arc<Runtime>>,
-    /// What it was made for: flags, largest render size, output size, and the
-    /// version of the title's headers (TwinPort: [`Context::second`]).
-    made_for: (u32, [u32; 2], [u32; 2], Option<u32>),
+    /// A reset the title asked that no dispatch has recorded yet ([`Context::reset_for`]).
+    pending_reset: AtomicBool,
 }
 
 impl Context {
-    /// TwinPort: another context like this one, for the second player's view:
-    /// the history of each view is its own.
-    pub(crate) fn second(&self) -> Self {
-        make(self.made_for).0
+    fn new(runtime: Option<Arc<Runtime>>) -> Context {
+        Context { runtime, pending_reset: AtomicBool::new(false) }
+    }
+
+    /// The reset a dispatch records: the title's, or one it asked before
+    /// that no dispatch has recorded yet. A dispatch that records nothing or
+    /// fails keeps it for the next, which would otherwise blend the history
+    /// from before the cut.
+    fn reset_for(&self, asked: bool) -> bool {
+        if asked {
+            self.pending_reset.store(true, Relaxed);
+        }
+        self.pending_reset.load(Relaxed)
+    }
+
+    /// A dispatch was recorded: the reset it carried is done.
+    fn recorded(&self) {
+        self.pending_reset.store(false, Relaxed);
     }
 }
 
@@ -266,22 +279,23 @@ fn make(made_for: (u32, [u32; 2], [u32; 2], Option<u32>)) -> (Context, u32) {
             "FSR: the title's upscaler context was not made: {why}; its dispatches record nothing and the output keeps \
              what it had"
         );
-        (Context { runtime: None, made_for }, if result == ffx::OK { ffx::ERROR } else { result })
+        (Context::new(None), if result == ffx::OK { ffx::ERROR } else { result })
     };
     let Some(api) = ffx::api() else { return refused("no FidelityFX runtime", ffx::ERROR) };
     if ffx::device_removed() {
         return refused("the host device is removed", ffx::ERROR);
     }
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
+    let version = title_version(desc);
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
     if version.is_some() {
         backend.header.next = &mut version_desc.header;
     }
     let mut create = CreateUpscale {
         header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
-        flags,
-        max_render,
-        max_upscale,
+        flags: title.flags,
+        max_render: title.max_render,
+        max_upscale: title.max_upscale,
         message: Some(message as Message),
     };
     let mut context: ffx::Context = std::ptr::null_mut();
@@ -303,16 +317,16 @@ fn make(made_for: (u32, [u32; 2], [u32; 2], Option<u32>)) -> (Context, u32) {
     CREATED.fetch_add(1, Relaxed);
     let running = ffx::provider(&mut context);
     tracing::info!(
-        flags = format_args!("{flags:#x}"),
-        max_render = format_args!("{}x{}", max_render[0], max_render[1]),
-        max_upscale = format_args!("{}x{}", max_upscale[0], max_upscale[1]),
+        flags = format_args!("{:#x}", title.flags),
+        max_render = format_args!("{}x{}", title.max_render[0], title.max_render[1]),
+        max_upscale = format_args!("{}x{}", title.max_upscale[0], title.max_upscale[1]),
         headers = version.map_or("none".to_owned(), |v| format!("{}.{}.{}", v >> 22, (v >> 12) & 0x3FF, v & 0xFFF)),
         runs = running.as_deref().unwrap_or("?"),
         "FSR: the title's upscaler context made"
     );
     *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = running;
     let upscaler = Upscaler { handle: context, gap: false };
-    (Context { runtime: Some(Arc::new(Runtime { context: Mutex::new(upscaler) })), made_for }, ffx::OK)
+    (Context::new(Some(Arc::new(Runtime { context: Mutex::new(upscaler) }))), ffx::OK)
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -402,6 +416,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     let _zone = larp_tracy::zone!("upscaler: FSR dispatch");
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
+    let requested_reset = ctx.reset_for(title.reset != 0);
     let mut code = ffx::ERROR;
     let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
@@ -460,11 +475,14 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     // passes are summed under the title's draw or dispatch ahead of
                     // it (`LARP_CARD_TIMES`, the profiler's zones).
                     crate::cardzones::own(list, "layer: upscaler (FSR)");
-                    let result = context.record(title.reset != 0, |handle, reset| {
+                    let result = context.record(requested_reset, |handle, reset| {
                         d.reset = u8::from(reset);
                         // SAFETY: the runtime's context, an open host list and live host resources.
                         unsafe { (api.dispatch)(handle, &d.header) }
                     });
+                    if result.0 == ffx::OK {
+                        ctx.recorded();
+                    }
                     drop(context);
                     // Write the real UAV before with_dispatch_resources restores its layout.
                     if result.0 == ffx::OK && let Some((src, strength, mode)) = external {
@@ -629,5 +647,20 @@ mod dispatch_tests {
         );
         assert_eq!(result, ffx::OK);
         assert!(moved.is_empty());
+    }
+
+    #[test]
+    fn a_reset_waits_for_a_dispatch_that_records_it() {
+        let ctx = Context::new(None);
+        assert!(!ctx.reset_for(false));
+        // Asked, then a dispatch that records nothing or fails.
+        assert!(ctx.reset_for(true));
+        assert!(ctx.reset_for(false));
+        ctx.recorded();
+        assert!(!ctx.reset_for(false));
+        // Asked again after a recorded one: one reset, not a backlog.
+        assert!(ctx.reset_for(true));
+        ctx.recorded();
+        assert!(!ctx.reset_for(false));
     }
 }
